@@ -1,8 +1,7 @@
 {
   "name": "dsh-smart-file-butler",
   "version": "1.0.0-rc.1",
-  "private": true,
-  "description": "DeepSeek Harness 智能本地文件管家",
+  "description": "DeepSeek Harness 智能本地文件管家，支持扫描、查重、整理预览和确认后执行。",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -33,13 +32,13 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "3.19.0",
-    "node-api-headers": "1.5.0"
+    "@deepseek-ai/schemastery": "3.19.0"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
     "typescript": "5.9.3",
-    "@deepseek-ai/dsh-tools": "0.0.1-rc.1"
+    "@deepseek-ai/dsh-tools": "0.0.1-rc.1",
+    "node-api-headers": "1.5.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"
@@ -48,5 +47,26 @@
     "@deepseek-ai/dsh-tools": {
       "optional": true
     }
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yzzshanyin-rgb/dsh-smart-file-butler.git"
+  },
+  "homepage": "https://github.com/yzzshanyin-rgb/dsh-smart-file-butler#readme",
+  "bugs": {
+    "url": "https://github.com/yzzshanyin-rgb/dsh-smart-file-butler/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-bundle",
+    "deepseek-harness",
+    "file-management",
+    "file-organizer"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ]
 }

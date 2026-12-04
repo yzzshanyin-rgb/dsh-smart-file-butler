@@ -4,6 +4,15 @@
 
 ## 安装
 
+npm 候选版安装包面向 **Apple Silicon（macOS 14 或更新版本）**，要求 DSH **0.2.2-rc.5**。
+
+```sh
+dsh plugin --profile web add dsh-smart-file-butler@1.0.0-rc.1
+dsh web
+```
+
+### 本地源码构建
+
 本地源码构建需 Node.js 22.13 或更高版本、npm 及 C 编译器。macOS 可安装 Xcode Command Line Tools。Linux 源码编译需要提供 `statx` 挂载标识的内核及系统头文件，以及可用的 `/proc/self/fd`。
 
 ```sh
@@ -12,7 +21,7 @@ npm run build
 dsh web --patch ./cordis.dev.yml
 ```
 
-也可将本机编译的 Bundle 安装到已有 DSH 配置中。
+在 macOS Apple Silicon 上，也可将本机编译的 Bundle 安装到已有 DSH 配置中。
 
 ```sh
 npm pack
@@ -20,7 +29,7 @@ dsh plugin --profile web add ./dsh-smart-file-butler-1.0.0-rc.1.tgz
 dsh web
 ```
 
-使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。Bundle 要求 DSH **0.2.2-rc.5**。归档内原生适配器与构建机器的平台及架构绑定。
+使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。Bundle 要求 DSH **0.2.2-rc.5**。npm 发布包只包含 macOS Apple Silicon 原生适配器。Linux 用户可按上面的源码方式加载只读版。
 
 ## 整理与撤销
 
@@ -76,7 +85,7 @@ AI 分类与命名建议默认关闭。启用后，界面仍会逐文件提示�
 
 | 环境 | 支持范围 |
 | --- | --- |
-| macOS Apple Silicon / DSH 0.2.2-rc.5 | 扫描、预览、整理及撤销。本机浏览器和真实文件验证通过。 |
+| macOS Apple Silicon / DSH 0.2.2-rc.5 | 扫描、预览、整理及撤销。本机 macOS 27.0.1 通过浏览器和真实文件验证。 |
 | Linux | 提供依赖 `statx` 和 `/proc/self/fd` 的扫描、查重与预览适配，无写入适配。 |
 | Windows | 目前只有构建及安全拒绝路径，文件系统适配待实现。 |
 

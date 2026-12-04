@@ -16,9 +16,10 @@ const require = createRequire(import.meta.url)
 const headers = dirname(require.resolve('node-api-headers/package.json'))
 const output = join(root, 'dist', 'native')
 mkdirSync(output, { recursive: true })
+const deployment = platform === 'darwin' ? ['-mmacosx-version-min=14.0'] : []
 const linker = platform === 'darwin' ? ['-bundle', '-undefined', 'dynamic_lookup'] : ['-shared']
 const result = spawnSync(process.env.CC || 'cc', [
-  '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', ...linker,
+  '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', ...deployment, ...linker,
   '-I', join(headers, 'include'), join(root, 'native', 'path.c'),
   '-o', join(output, `path-${platform}-${process.arch}.node`),
 ], { stdio: 'inherit' })
@@ -27,7 +28,7 @@ if (result.status !== 0) process.exit(result.status ?? 1)
 
 if (platform === 'darwin') {
   const helper = spawnSync(process.env.CC || 'cc', [
-    '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+    '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations', ...deployment,
     join(root, 'native', 'move-darwin.c'), '-o', join(output, `move-${platform}-${process.arch}`),
   ], { stdio: 'inherit' })
   if (helper.error) throw helper.error
