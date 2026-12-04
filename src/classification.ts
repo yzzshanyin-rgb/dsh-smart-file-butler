@@ -24,6 +24,7 @@ extensions('演示文稿', 'application/x-iwork-keynote-sffkey', 'keynote key')
 extensions('图片', 'image/jpeg', 'jpg jpeg')
 extensions('图片', 'image/png', 'png')
 extensions('图片', 'image/gif', 'gif')
+extensions('图片', 'image/tiff', 'tif tiff')
 extensions('图片', 'image/webp', 'webp')
 extensions('图片', 'image/heic', 'heic heif')
 extensions('视频', 'video/mp4', 'mp4')
@@ -116,7 +117,7 @@ export function validateRules(input: unknown): Rule[] {
       throw new ButlerError('SFB_INVALID_RULE', '规则需要唯一 ID、名称和整数优先级。')
     }
     ids.add(rule.id)
-    if (rule.action.directory !== undefined) parts(rule.action.directory, true)
+    if (rule.action.directory !== undefined) validateDirectoryTemplate(rule.action.directory)
     if (rule.when.under !== undefined) parts(rule.when.under)
     if (rule.action.rename !== undefined) validateTemplate(rule.action.rename)
     if (Object.values(rule.action).every((value) => value === undefined || value === false)) {
@@ -152,15 +153,59 @@ export function validateTemplate(template: string) {
   }
 }
 
-export function rename(file: FileRecord, template: string, category: Category, index: number) {
+function dateValue(file: FileRecord, source: 'modified' | 'capture' | 'document') {
+  if (source === 'capture') return file.captureDate
+  if (source === 'document') return file.documentDate
+  return new Date(file.modifiedAt).toISOString().slice(0, 10)
+}
+
+function checkDate(template: string, date: string | undefined, source: 'modified' | 'capture' | 'document') {
+  if (/\{(?:date|year|month)\}/u.test(template) &&
+      (!date || (date.length < 10 && /\{(?:date|month)\}/u.test(template)))) {
+    throw new ButlerError(source === 'capture' ? 'SFB_CAPTURE_DATE_UNAVAILABLE' : 'SFB_DOCUMENT_DATE_UNAVAILABLE',
+      source === 'capture' ? '未找到拍摄日期，已保留原位置。' : '文档没有可确定的日期，已保留原位置。')
+  }
+}
+
+export function validateDirectoryTemplate(template: string) {
+  parts(template, true)
+  if (/[{}]/u.test(template.replace(/\{(?:category|year|month|date)\}/gu, ''))) {
+    throw new ButlerError('SFB_INVALID_TEMPLATE', '目标目录模板仅支持分类、年份、月份和日期。')
+  }
+}
+
+export function directoryFor(template: string, file: FileRecord, category: Category, source: 'modified' | 'capture' | 'document' = 'modified') {
+  const date = dateValue(file, source)
+  checkDate(template, date, source)
+  const fields: Record<string, string | undefined> = { category, date, year: date?.slice(0, 4), month: date?.slice(5, 7) }
+  const output = template.replace(/\{([a-z]+)\}/gu, (_, key: string) => fields[key] ?? '')
+  parts(output, true)
+  return output
+}
+
+export function documentDate(title: string | undefined) {
+  if (!title) return
+  const years = new Set([...title.matchAll(/(?<!\d)(?:19|20)\d{2}(?!\d)/gu)].map((match) => match[0]))
+  if (years.size !== 1) return
+  const exact = new Set([...title.matchAll(/(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:日|(?!\d))/gu)].map((match) =>
+    `${match[1]}-${match[2]!.padStart(2, '0')}-${match[3]!.padStart(2, '0')}`).filter((text) => {
+      const parsed = new Date(text + 'T00:00:00Z')
+      return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === text
+    }))
+  if (exact.size > 1) return
+  return exact.size === 1 ? [...exact][0] : [...years][0]
+}
+
+export function rename(file: FileRecord, template: string, category: Category, index: number, dateSource: 'modified' | 'capture' | 'document' = 'modified') {
   const extension = extname(file.name)
-  const date = new Date(file.modifiedAt).toISOString().slice(0, 10)
+  const date = dateValue(file, dateSource)
+  checkDate(template, date, dateSource)
   const variables: Record<string, string> = {
     name: extension ? file.name.slice(0, -extension.length) : file.name,
-    ext: extension.slice(1), date, year: date.slice(0, 4), month: date.slice(5, 7),
-    category, seq: String(index).padStart(3, '0'),
+    ext: extension.slice(1), date: date ?? '', year: date?.slice(0, 4) ?? '', month: date?.slice(5, 7) ?? '',
+    category, seq: String(index).padStart(3, '0'), title: file.title ?? '',
   }
-  if (template.includes('{title}')) {
+  if (template.includes('{title}') && !file.title) {
     throw new ButlerError('SFB_TITLE_UNAVAILABLE', '文档标题未提取，已保留原名称。')
   }
   let result = template.replace(/\{([a-z]+)\}/gu, (_, key: string) => variables[key] ?? '')
@@ -171,4 +216,22 @@ export function rename(file: FileRecord, template: string, category: Category, i
   }
   parts(result, true)
   return result
+}
+
+const documentTags: Array<[RegExp, string]> = [
+  [/合同|协议|agreement|contract/iu, '合同'],
+  [/发票|invoice/iu, '发票'],
+  [/报告|report/iu, '报告'],
+  [/简历|résumé|resume/iu, '简历'],
+]
+
+export function contentClassification(file: FileRecord): Classification | null {
+  const current = file.classification
+  if (!current || !file.title) return current
+  const hint = documentTags.find(([pattern]) => pattern.test(file.title!))
+  if (!hint || current.category !== '文档') return current
+  return {
+    ...current, subcategory: hint[1], method: 'content', confidence: Math.max(0.8, current.confidence),
+    reason: `文档标题匹配「${hint[1]}」`,
+  }
 }

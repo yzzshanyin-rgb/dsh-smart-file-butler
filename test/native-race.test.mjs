@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { constants, closeSync, fstatSync, openSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { canMove, fingerprint } from '../dist/guard.js'
+import { resolvedPath } from './fixture.mjs'
+
+const options = { skip: !process.env.SFB_TEST_WRITES || !canMove(), timeout: 10_000 }
+
+async function runRace(t, operation, sourceMarker, destination, concurrentChange) {
+  const work = await mkdtemp(join(resolvedPath, '.sfb-test-race-'))
+  const root = join(work, 'root')
+  const outside = join(work, 'outside')
+  await Promise.all([mkdir(root), mkdir(outside)])
+  await mkdir(join(root, 'target'))
+  await writeFile(join(root, 'source.txt'), 'original')
+  const nativeSource = await readFile(join(resolvedPath, 'native/move-darwin.c'), 'utf8')
+  assert.ok(nativeSource.includes(sourceMarker))
+  const modified = nativeSource.replace(sourceMarker, `{
+    char go;
+    if (write(1, "ready", 5) != 5 || read(0, &go, 1) != 1) return DENIED;
+  }
+  ${sourceMarker}`)
+  const source = join(work, 'race.c')
+  const binary = join(work, 'race')
+  await writeFile(source, modified)
+  const compiled = spawnSync(process.env.CC || 'cc', ['-Wno-deprecated-declarations', source, '-o', binary], { encoding: 'utf8' })
+  assert.equal(compiled.status, 0, compiled.stderr || compiled.error?.message)
+  const rootFd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY)
+  const sourceFd = openSync(join(root, 'source.txt'), constants.O_RDONLY)
+  const child = spawn(binary, [root, 'source.txt', destination, fingerprint(fstatSync(sourceFd, { bigint: true }))],
+    { stdio: ['pipe', 'pipe', 'inherit', rootFd, sourceFd] })
+  closeSync(sourceFd)
+  closeSync(rootFd)
+  const exited = once(child, 'exit')
+  t.after(async () => {
+    if (child.exitCode === null && !child.signalCode) child.kill()
+    await exited
+    await rm(work, { recursive: true, force: true })
+  })
+  const first = await Promise.race([once(child.stdout, 'data').then(([data]) => data.toString()), exited.then(([status]) => status)])
+  assert.equal(first, 'ready', operation)
+  await concurrentChange(root, outside)
+  child.stdin.end('y')
+  const [status] = await exited
+  return { status, root, outside }
+}
+
+test('最终系统调用禁止覆盖在预检之后出现的目标', options, async (t) => {
+  const { status, root } = await runRace(t, 'no replace', 'const unsigned int flags', 'target/source.txt', (root) =>
+    writeFile(join(root, 'target/source.txt'), 'existing'))
+  assert.equal(status, 2)
+  assert.equal(await readFile(join(root, 'target/source.txt'), 'utf8'), 'existing')
+  assert.equal(await readFile(join(root, 'source.txt'), 'utf8'), 'original')
+})
+
+test('最终系统调用拒绝在预检后被替换为链接的父目录', options, async (t) => {
+  const { status, root, outside } = await runRace(t, 'rename beneath', 'const unsigned int flags', 'target/source.txt', async (root, outside) => {
+    const moved = join(outside, 'renamed')
+    await rename(join(root, 'target'), moved)
+    await symlink(moved, join(root, 'target'))
+  })
+  assert.notEqual(status, 0)
+  await assert.rejects(readFile(join(outside, 'renamed/source.txt')), { code: 'ENOENT' })
+  assert.equal(await readFile(join(root, 'source.txt'), 'utf8'), 'original')
+})
+
+test('父目录已经打开但被移出后，系统沙箱阻止在授权根外建立子目录', options, async (t) => {
+  const { status, root, outside } = await runRace(t, 'mkdir fence', 'const int made = mkdirat', 'target/new/source.txt', (root, outside) =>
+    rename(join(root, 'target'), join(outside, 'renamed')))
+  assert.notEqual(status, 0)
+  await assert.rejects(readFile(join(outside, 'renamed/new')), { code: 'ENOENT' })
+  assert.equal(await readFile(join(root, 'source.txt'), 'utf8'), 'original')
+})

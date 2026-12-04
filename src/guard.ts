@@ -1,24 +1,39 @@
-import { constants, closeSync, fstatSync, openSync, read, readSync, realpathSync } from 'node:fs'
+import { accessSync, constants, closeSync, fstatSync, openSync, read, readSync, realpathSync } from 'node:fs'
 import type { BigIntStats } from 'node:fs'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
+import { readMetadata } from './metadata.js'
 import { ButlerError } from './types.js'
-import type { FileRecord, Root } from './types.js'
+import type { FileRecord, Operation, Root } from './types.js'
 
 type Entry = [string, 'directory' | 'file' | 'other' | 'error']
 interface NativePaths {
   openChild(fd: number, name: string, directory: boolean): number
   descriptorPath(fd: number): string
   mountId(fd: number): bigint
+  tryLock(fd: number): boolean
   listChildren(fd: number, limit: number): Entry[] & { truncated: boolean }
 }
 
 const require = createRequire(import.meta.url)
 const readChunk = promisify(read)
 const HOME = realpathSync(homedir())
+const helper = fileURLToPath(new URL(`./native/move-${process.platform}-${process.arch}`, import.meta.url))
+
+export function canMove() {
+  if (process.platform !== 'darwin') return false
+  try {
+    accessSync(helper, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
 const SYSTEM_PATHS = [
   '/System', '/Library', '/Applications', '/Network', '/dev', '/proc', '/sys',
   '/bin', '/sbin', '/etc', '/usr', '/private', '/var', '/tmp', '/boot', '/root',
@@ -58,6 +73,8 @@ export function parts(path: string, portable = false): string[] {
 export class Guard {
   readonly #native: NativePaths
   readonly #protectedPaths: string[]
+  #hashing = 0
+  readonly #hashWaiters: Array<() => void> = []
 
   constructor(stateDir: string) {
     try {
@@ -199,18 +216,125 @@ export class Guard {
     }
   }
 
+  lock(path: string) {
+    const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
+    try {
+      const info = fstatSync(fd)
+      if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o077) !== 0 ||
+          (process.getuid && info.uid !== process.getuid())) {
+        throw new ButlerError('SFB_STATE_UNSAFE', '操作锁必须是当前用户的私有文件。')
+      }
+      if (this.#native.tryLock(fd)) return fd
+    } catch (error) {
+      closeSync(fd)
+      throw error
+    }
+    closeSync(fd)
+    return undefined
+  }
+
+  status(root: Root, path: string) {
+    const fd = this.open(root, path, false)
+    try {
+      return fingerprint(fstatSync(fd, { bigint: true }))
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  move(root: Root, operation: Operation, lock: number) {
+    if (!root.allowWrite) throw new ButlerError('SFB_READ_ONLY_ROOT', '此目录为只读授权。')
+    if (!canMove()) throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '当前平台只允许分析与预览。')
+    const { source, target } = operation
+    if (!target || !parts(target, true).length || target === source ||
+        this.excluded(root, source, true) || this.excluded(root, target, true)) {
+      throw new ButlerError('SFB_PATH_ESCAPE', '源或目标超出授权范围。')
+    }
+
+    const rootFd = this.open(root, '', true)
+    try {
+      const sourceFd = this.open(root, source, false)
+      try {
+        const before = fingerprint(fstatSync(sourceFd, { bigint: true }))
+        if (before !== operation.fingerprint) {
+          throw new ButlerError('SFB_FILE_CHANGED', '原文件已变化，请重新扫描。', true)
+        }
+        const result = spawnSync(helper, [root.path, source, target, before], {
+          stdio: ['ignore', 'ignore', 'ignore', rootFd, sourceFd, lock], timeout: 30_000,
+        })
+        switch (result.status) {
+          case 0:
+            try {
+              const after = this.status(root, target)
+              if (sameAfterMove(before, after)) return after
+            } catch {
+              // A successful syscall without a verified final state is unresolved.
+            }
+            break
+          case 1: throw new ButlerError('SFB_FILE_CHANGED', '执行前文件或目录发生了变化。', true)
+          case 2: throw new ButlerError('SFB_TARGET_EXISTS', '目标已存在，文件已保留在原处。')
+          case 3: throw new ButlerError('SFB_PERMISSION_DENIED', '系统拒绝此次移动。')
+          case 4: throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '系统或文件系统缺少安全移动能力。')
+          case 5: throw new ButlerError('SFB_CROSS_VOLUME_UNSUPPORTED', '禁止跨卷移动。')
+        }
+        throw new ButlerError('SFB_NEEDS_RECOVERY', '无法核实移动结果，请查阅操作记录。')
+      } finally {
+        closeSync(sourceFd)
+      }
+    } finally {
+      closeSync(rootFd)
+    }
+  }
+
   verify(root: Root, file: FileRecord) {
+    if (this.status(root, file.relativePath) !== file.fingerprint) {
+      throw new ButlerError('SFB_FILE_CHANGED', '文件已变化，请重新扫描。', true)
+    }
+  }
+
+  metadata(root: Root, file: FileRecord, excerpt = false) {
     const fd = this.open(root, file.relativePath, false)
     try {
-      if (fingerprint(fstatSync(fd, { bigint: true })) !== file.fingerprint) {
+      const stat = fstatSync(fd, { bigint: true })
+      if (fingerprint(stat) !== file.fingerprint) {
         throw new ButlerError('SFB_FILE_CHANGED', '文件已变化，请重新扫描。', true)
       }
+      const size = Number(stat.size)
+      const metadata = readMetadata(file.extension, {
+        size,
+        read: (offset, requested) => {
+          if (offset < 0 || !Number.isSafeInteger(offset) || offset >= size || requested <= 0) return Buffer.alloc(0)
+          const length = Math.min(requested, size - offset, 1024 * 1024)
+          this.#verifyDescriptor(fd, join(root.path, file.relativePath))
+          const buffer = Buffer.alloc(length)
+          return buffer.subarray(0, readSync(fd, buffer, 0, length, offset))
+        },
+      }, excerpt)
+      this.#verifyDescriptor(fd, join(root.path, file.relativePath))
+      if (fingerprint(fstatSync(fd, { bigint: true })) !== file.fingerprint) {
+        throw new ButlerError('SFB_FILE_CHANGED', '读取元数据期间文件发生变化。', true)
+      }
+      return metadata
     } finally {
       closeSync(fd)
     }
   }
 
   async hash(root: Root, file: FileRecord, signal: AbortSignal | undefined, check: () => void) {
+    if (this.#hashing < 2) this.#hashing++
+    else await new Promise<void>((resolve) => { this.#hashWaiters.push(resolve) })
+    try {
+      signal?.throwIfAborted()
+      check()
+      return await this.#hashFile(root, file, signal, check)
+    } finally {
+      const next = this.#hashWaiters.shift()
+      if (next) next()
+      else this.#hashing--
+    }
+  }
+
+  async #hashFile(root: Root, file: FileRecord, signal: AbortSignal | undefined, check: () => void) {
     const fd = this.open(root, file.relativePath, false)
     const digest = createHash('sha256')
     try {
@@ -241,4 +365,12 @@ export class Guard {
       closeSync(fd)
     }
   }
+}
+
+// Rename updates ctime while preserving identity, mtime and birth time.
+export function sameAfterMove(before: string, after: string) {
+  const old = before.split(':')
+  const current = after.split(':')
+  return old.length === 6 && current.length === 6 &&
+    old.every((part, index) => index === 4 || part === current[index])
 }

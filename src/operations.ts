@@ -1,0 +1,390 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { closeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
+import { canMove, sameAfterMove } from './guard.js'
+import type { Guard } from './guard.js'
+import { editPlan, sealPlan, targetCollision } from './plans.js'
+import type { PlanEdit } from './plans.js'
+import type { Store } from './store.js'
+import { ButlerError, errorCode } from './types.js'
+import type { Batch, JournalEntry, Log, Operation, Plan, Root } from './types.js'
+
+const canonical = (value: string) => value.normalize('NFC').toLowerCase()
+const digestToken = (token: string) => createHash('sha256').update(token).digest('hex')
+
+export class Operations {
+  readonly #lockPath: string
+  #active?: { batchId: string; finished: Promise<void> }
+  #closed = false
+
+  constructor(
+    readonly store: Store, readonly guard: Guard,
+    readonly ttlSeconds: number, readonly retentionDays: number, readonly log: Log,
+  ) {
+    this.#lockPath = join(store.path, 'operation.lock')
+    const lock = this.guard.lock(this.#lockPath)
+    if (lock !== undefined) {
+      try {
+        this.#recoverInterrupted()
+        this.cleanup()
+      } finally {
+        closeSync(lock)
+      }
+    }
+  }
+
+  writable(rootId: string) {
+    const root = this.store.root(rootId)
+    if (!root) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
+    if (!root.allowWrite) throw new ButlerError('SFB_READ_ONLY_ROOT', '请在目录设置中启用整理写入。')
+    if (!canMove()) throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '当前平台只允许分析与预览。')
+    return root
+  }
+
+  #plan(id: string, expected: string) {
+    const plan = this.store.plan(id)
+    if (!plan) throw new ButlerError('SFB_PLAN_NOT_FOUND', '计划不存在或授权已撤销。')
+    if (plan.expiresAt <= Date.now()) throw new ButlerError('SFB_PLAN_EXPIRED', '计划已过期，请重新生成。')
+    if (plan.digest !== expected) throw new ButlerError('SFB_PLAN_MISMATCH', '预览已变化，请重新查看后确认。')
+    return plan
+  }
+
+  edit(planId: string, digest: string, edits: PlanEdit[]) {
+    const plan = this.#plan(planId, digest)
+    const root = this.store.root(plan.rootId)
+    if (!root) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
+    if (plan.undoBatchId && edits.some((edit) => edit.target !== undefined)) {
+      throw new ButlerError('SFB_UNDO_CONFLICT', '恢复目标固定为文件原路径。')
+    }
+    const updated = editPlan(this.guard, root, plan, edits)
+    this.store.replacePlan(updated, digest)
+    return updated
+  }
+
+  discard(planId: string, digest: string) {
+    return this.store.discardPlan(planId, digest)
+  }
+
+  selectAll(planId: string, digest: string, selected: boolean) {
+    const plan = this.#plan(planId, digest)
+    const edits = plan.operations.filter((operation) => operation.type !== 'SKIP')
+      .map((operation) => ({ id: operation.id, selected }))
+    return this.edit(planId, digest, edits)
+  }
+
+  approve(planId: string, expectedDigest: string, ownerId: string) {
+    if (!ownerId) throw new ButlerError('SFB_APPROVAL_REQUIRED', '需要可信用户确认。')
+    return this.store.transaction(() => {
+      const plan = this.#plan(planId, expectedDigest)
+      this.writable(plan.rootId)
+      if (!plan.operationCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
+      if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
+      const token = randomBytes(32).toString('base64url')
+      const createdAt = Date.now()
+      const expiresAt = Math.min(plan.expiresAt, createdAt + 90_000)
+      this.store.addApproval({
+        tokenHash: digestToken(token), planId, planDigest: plan.digest, ownerId,
+        rootId: plan.rootId, createdAt, expiresAt,
+      })
+      return { token, expiresAt }
+    })
+  }
+
+  start(planId: string, expectedDigest: string, token: string, ownerId: string) {
+    if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
+    if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) {
+      throw new ButlerError('SFB_APPROVAL_REQUIRED', '需要可信用户确认。')
+    }
+    const hash = digestToken(token)
+    const verifyApproval = () => {
+      const approval = this.store.approval(hash)
+      if (!approval || approval.data.ownerId !== ownerId || approval.data.planId !== planId) {
+        throw new ButlerError('SFB_APPROVAL_REQUIRED', '审批无效或归属其他用户。')
+      }
+      if (approval.data.planDigest !== expectedDigest) {
+        throw new ButlerError('SFB_PLAN_MISMATCH', '预览已变化，请重新确认。')
+      }
+      return approval
+    }
+    const previous = verifyApproval().batchId
+    if (previous) return this.batch(previous)
+    const lock = this.guard.lock(this.#lockPath)
+    if (lock === undefined) throw new ButlerError('SFB_BUSY', '另一个整理批次正在执行。', true)
+    try {
+      this.#recoverInterrupted()
+      const batch = this.store.transaction(() => {
+        const approval = verifyApproval().data
+        if (approval.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
+        const plan = this.#plan(planId, expectedDigest)
+        const root = this.writable(plan.rootId)
+        if (root.id !== approval.rootId) throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
+        if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
+        const selected = plan.operations.filter((operation) => operation.selected && operation.type !== 'SKIP' && operation.target)
+        if (!selected.length || selected.length !== plan.operationCount) {
+          throw new ButlerError('SFB_PLAN_EMPTY', '计划中没有有效操作。')
+        }
+        const batch: Batch = {
+          id: randomUUID(), planId, planDigest: plan.digest, rootId: root.id, rootPath: root.path,
+          scanId: plan.scanId, ruleVersion: plan.ruleVersion, startedAt: Date.now(),
+          kind: plan.undoBatchId ? 'undo' : 'organize', reversesBatchId: plan.undoBatchId,
+          status: 'running', operationCount: plan.operations.length, successCount: 0, failedCount: 0,
+          skippedCount: plan.operations.length - selected.length, recoveryCount: 0,
+        }
+        this.store.beginBatch(batch, plan.operations.map((operation) => ({
+          operation, state: operation.selected ? 'pending' : 'skipped',
+          code: operation.selected ? undefined : operation.conflict,
+        })))
+        this.store.consumeApproval(hash, batch.id)
+        return batch
+      })
+      const finished = setImmediate().then(() => this.#run(batch, lock)).finally(() => {
+        closeSync(lock)
+        this.#active = undefined
+      })
+      void finished.catch(() => {})
+      this.#active = { batchId: batch.id, finished }
+      this.log('info', 'batch-start', { batchId: batch.id, kind: batch.kind })
+      return batch
+    } catch (error) {
+      closeSync(lock)
+      throw error
+    }
+  }
+
+  #result(batch: Batch, entry: JournalEntry, committed: string): JournalEntry {
+    if (entry.operation.reversesId) {
+      const original = this.store.journalEntry(entry.operation.reversesId)
+      if (!original || original.batchId !== batch.reversesBatchId || original.data.state !== 'succeeded') {
+        return { ...entry, state: 'needs_recovery', code: 'SFB_UNDO_CONFLICT', finishedAt: Date.now() }
+      }
+      this.store.saveEntry({ ...original.data, state: 'undone', undoneAt: Date.now() })
+    }
+    return { ...entry, state: 'succeeded', finishedAt: Date.now(), committedFingerprint: committed }
+  }
+
+  #validateUndo(batch: Batch, operation: Operation) {
+    if (batch.kind !== 'undo') return
+    const prior = operation.reversesId && this.store.journalEntry(operation.reversesId)
+    if (!prior || prior.batchId !== batch.reversesBatchId || prior.data.state !== 'succeeded' ||
+        prior.data.operation.source !== operation.target || prior.data.operation.target !== operation.source ||
+        prior.data.committedFingerprint !== operation.fingerprint) {
+      throw new ButlerError('SFB_UNDO_CONFLICT', '原记录已撤销或恢复依据已变化。')
+    }
+  }
+
+  async #run(batch: Batch, lock: number) {
+    try {
+      const entries = this.store.journal(batch.id)
+      const blocked = this.store.unresolvedPaths(batch.rootId)
+      for (const entry of entries) {
+        if (entry.state !== 'pending') continue
+        await setImmediate()
+        if (this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite) break
+        const prepared: JournalEntry = { ...entry, state: 'prepared', startedAt: Date.now() }
+        // The intent is committed before touching disk. The next transaction
+        // serializes an individual filesystem action with root policy updates.
+        this.store.saveEntry(prepared)
+        this.store.transaction(() => {
+          let result: JournalEntry | undefined
+          let committed: string | undefined
+          try {
+            const root = this.writable(batch.rootId)
+            const plan = this.store.planSummary(batch.planId)
+            if (!plan || plan.root_id !== root.id || plan.digest !== batch.planDigest) {
+              throw new ButlerError('SFB_PLAN_MISMATCH', '目录或计划已变化。')
+            }
+            if (Number(plan.expires_at) <= Date.now()) throw new ButlerError('SFB_PLAN_EXPIRED', '计划已过期。')
+            if (this.store.batchCancelled(batch.id)) throw new ButlerError('SFB_CANCELLED', '用户已取消。')
+            const target = entry.operation.target!
+            if (blocked.has(canonical(entry.operation.source)) || blocked.has(canonical(target))) {
+              throw new ButlerError('SFB_RECOVERY_REQUIRED', '此路径已有待核实记录。')
+            }
+            this.#validateUndo(batch, entry.operation)
+            committed = this.guard.move(root, entry.operation, lock)
+          } catch (error) {
+            const code = errorCode(error)
+            const state = code === 'SFB_NEEDS_RECOVERY' ? 'needs_recovery' :
+              ['SFB_TARGET_EXISTS', 'SFB_FILE_CHANGED', 'SFB_CANCELLED', 'SFB_UNDO_CONFLICT',
+                'SFB_RECOVERY_REQUIRED', 'SFB_PLAN_EXPIRED'].includes(code) ? 'skipped' : 'failed'
+            result = { ...prepared, state, code, finishedAt: Date.now() }
+          }
+          result ??= this.#result(batch, prepared, committed!)
+          if (result.state === 'needs_recovery') {
+            blocked.add(canonical(entry.operation.source))
+            blocked.add(canonical(entry.operation.target!))
+          }
+          this.store.saveEntry(result)
+          this.#increment(batch, result)
+          this.store.saveBatch(batch)
+        })
+      }
+      const cancelled = this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite
+      this.#finish(batch, cancelled ? 'SFB_CANCELLED' : undefined)
+    } catch {
+      // Keep prepared operations durable. Recovery checks their paths after
+      // acquiring the interprocess lock and never resubmits the mutation.
+      try { this.#recoverInterrupted() } catch { this.log('error', 'database-unavailable', { batchId: batch.id }) }
+    }
+  }
+
+  #increment(batch: Batch, entry: JournalEntry) {
+    if (entry.state === 'succeeded' || entry.state === 'undone') batch.successCount++
+    if (entry.state === 'failed') batch.failedCount++
+    if (entry.state === 'skipped') batch.skippedCount++
+    if (entry.state === 'needs_recovery') batch.recoveryCount++
+  }
+
+  #finish(batch: Batch, interrupted?: string) {
+    this.store.transaction(() => {
+      batch.successCount = batch.failedCount = batch.skippedCount = batch.recoveryCount = 0
+      let selectedSkipped = false
+      for (const entry of this.store.journal(batch.id)) {
+        if (entry.state === 'pending') {
+          entry.state = 'skipped'
+          entry.code = interrupted ?? 'SFB_INTERRUPTED'
+          this.store.saveEntry(entry)
+        }
+        if (entry.state === 'skipped' && entry.operation.selected) selectedSkipped = true
+        this.#increment(batch, entry)
+      }
+      batch.finishedAt = Date.now()
+      batch.status = interrupted === 'SFB_CANCELLED' ? 'cancelled' :
+        batch.recoveryCount || batch.failedCount || selectedSkipped || interrupted
+          ? (batch.successCount ? 'partial' : 'failed') : 'completed'
+      this.store.saveBatch(batch)
+    })
+    this.log(batch.status === 'failed' ? 'error' : batch.status === 'partial' ? 'warn' : 'info', 'batch-finished', {
+      batchId: batch.id, status: batch.status, success: batch.successCount, failed: batch.failedCount,
+      skipped: batch.skippedCount, needsRecovery: batch.recoveryCount,
+    })
+  }
+
+  #inspectRecovery(batch: Batch, entry: JournalEntry) {
+    const unresolved: JournalEntry = {
+      ...entry, state: 'needs_recovery', code: 'SFB_NEEDS_RECOVERY', finishedAt: Date.now(),
+    }
+    const root = this.store.root(batch.rootId)
+    if (!root || !entry.operation.target) return unresolved
+    const probe = (path: string) => {
+      try {
+        return this.guard.status(root, path)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        throw error
+      }
+    }
+    try {
+      const from = probe(entry.operation.source)
+      const to = probe(entry.operation.target)
+      if (!from && to && sameAfterMove(entry.operation.fingerprint, to)) {
+        return this.#result(batch, entry, to)
+      }
+      if (from === entry.operation.fingerprint && !to) {
+        return { ...entry, state: 'skipped', code: 'SFB_INTERRUPTED', finishedAt: Date.now() } as JournalEntry
+      }
+    } catch {
+      return unresolved
+    }
+    return unresolved
+  }
+
+  #recoverInterrupted() {
+    for (const batch of this.store.activeBatches()) {
+      this.store.transaction(() => {
+        for (const entry of this.store.journal(batch.id)) {
+          if (entry.state === 'prepared') this.store.saveEntry(this.#inspectRecovery(batch, entry))
+        }
+      })
+      this.#finish(batch, 'SFB_INTERRUPTED')
+    }
+  }
+
+  reconcile(id: string) {
+    const lock = this.guard.lock(this.#lockPath)
+    if (lock === undefined) throw new ButlerError('SFB_BUSY', '请等待正在执行的批次。', true)
+    try {
+      const batch = this.batch(id)
+      this.store.transaction(() => {
+        for (const entry of this.store.journal(id)) {
+          if (entry.state === 'needs_recovery') this.store.saveEntry(this.#inspectRecovery(batch, entry))
+        }
+      })
+      this.#finish(batch)
+      return this.batch(id)
+    } finally {
+      closeSync(lock)
+    }
+  }
+
+  undoPreview(batchId: string) {
+    const batch = this.batch(batchId)
+    if (batch.kind !== 'organize' || !batch.finishedAt) {
+      throw new ButlerError('SFB_UNDO_CONFLICT', '仅可撤销已结束的整理批次。')
+    }
+    const root = this.store.root(batch.rootId)
+    if (!root) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '原授权已撤销。')
+    const operations = this.store.journal(batchId).filter((row) => row.committedFingerprint && row.operation.target)
+      .reverse().map((row): Operation => {
+        const source = row.operation.target!
+        const target = row.operation.source
+        let conflict: string | undefined
+        try {
+          if (row.state !== 'succeeded' || this.guard.excluded(root, target, true) ||
+              this.guard.status(root, source) !== row.committedFingerprint) {
+            throw new ButlerError('SFB_UNDO_CONFLICT', '整理后的文件已变化或已撤销。')
+          }
+          conflict = targetCollision(this.guard, root, target)
+        } catch (error) {
+          conflict = errorCode(error)
+        }
+        return {
+          id: randomUUID(), fileId: row.operation.fileId, source, target,
+          type: conflict ? 'SKIP' : dirname(source) === dirname(target) ? 'RENAME' : 'MOVE',
+          reason: conflict ? '恢复条件不满足' : '恢复到整理前的位置',
+          fingerprint: row.committedFingerprint!, confidence: 1, size: row.operation.size,
+          selected: !conflict, conflict, reversesId: row.operation.id, contentDerived: row.operation.contentDerived,
+        }
+      })
+    const createdAt = Date.now()
+    const plan = sealPlan({
+      id: randomUUID(), scanId: batch.scanId, rootId: batch.rootId, ruleVersion: batch.ruleVersion,
+      createdAt, expiresAt: createdAt + this.ttlSeconds * 1000, operations, warnings: [],
+      operationCount: operations.filter((operation) => operation.selected).length,
+      totalBytes: operations.reduce((sum, op) => sum + (op.selected ? op.size : 0), 0),
+      undoBatchId: batchId,
+    })
+    this.store.transaction(() => {
+      const current = this.store.root(root.id)
+      if (!current || current.revision !== root.revision) {
+        throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录授权已变化。')
+      }
+      this.store.addPlan(plan)
+    })
+    return plan
+  }
+
+  batch(id: string) {
+    const batch = this.store.batch(id)
+    if (!batch) throw new ButlerError('SFB_BATCH_NOT_FOUND', '操作记录不存在。')
+    return batch
+  }
+
+  cancel(id: string) {
+    return this.store.requestBatchCancel(id)
+  }
+
+  cleanup() {
+    return this.store.cleanupHistory(Date.now() - this.retentionDays * 86_400_000)
+  }
+
+  async close() {
+    this.#closed = true
+    await this.#active?.finished
+  }
+
+  async wait(id: string) {
+    if (this.#active?.batchId === id) await this.#active.finished
+    return this.batch(id)
+  }
+}

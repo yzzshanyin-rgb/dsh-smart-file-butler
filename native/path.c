@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 static napi_value fail(napi_env env, int error) {
@@ -19,6 +20,8 @@ static napi_value fail(napi_env env, int error) {
     case ENOTDIR: code = "ENOTDIR"; break;
     case ENAMETOOLONG: code = "ENAMETOOLONG"; break;
     case EINVAL: code = "EINVAL"; break;
+    case EEXIST: code = "EEXIST"; break;
+    case EXDEV: code = "EXDEV"; break;
   }
   napi_throw_error(env, code, code);
   return NULL;
@@ -168,10 +171,23 @@ static napi_value list_children(napi_env env, napi_callback_info info) {
   return result;
 }
 
+static napi_value try_lock(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t count = 1;
+  int32_t fd;
+  napi_get_cb_info(env, info, &count, &arg, NULL, NULL);
+  if (count != 1 || napi_get_value_int32(env, arg, &fd) != napi_ok) return fail(env, EINVAL);
+  const int locked = flock(fd, LOCK_EX | LOCK_NB);
+  if (locked < 0 && errno != EWOULDBLOCK && errno != EAGAIN) return fail(env, errno);
+  napi_get_boolean(env, locked == 0, &result);
+  return result;
+}
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor methods[] = {
     { "openChild", NULL, open_child, NULL, NULL, NULL, napi_default, NULL },
     { "descriptorPath", NULL, descriptor_path, NULL, NULL, NULL, napi_default, NULL },
+    { "tryLock", NULL, try_lock, NULL, NULL, NULL, napi_default, NULL },
     { "mountId", NULL, mount_id, NULL, NULL, NULL, napi_default, NULL },
     { "listChildren", NULL, list_children, NULL, NULL, NULL, napi_default, NULL }
   };

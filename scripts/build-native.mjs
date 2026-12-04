@@ -1,16 +1,17 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { cpSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const root = fileURLToPath(new URL('..', import.meta.url))
+cpSync(join(root, 'ui'), join(root, 'dist', 'ui'), { recursive: true })
 const platform = process.platform
 if (platform !== 'darwin' && platform !== 'linux') {
-  console.log('此平台暂不提供文件系统适配器。')
+  console.log('此平台暂不提供原生文件系统适配器。')
   process.exit(0)
 }
 
-const root = fileURLToPath(new URL('..', import.meta.url))
 const require = createRequire(import.meta.url)
 const headers = dirname(require.resolve('node-api-headers/package.json'))
 const output = join(root, 'dist', 'native')
@@ -22,4 +23,13 @@ const result = spawnSync(process.env.CC || 'cc', [
   '-o', join(output, `path-${platform}-${process.arch}.node`),
 ], { stdio: 'inherit' })
 if (result.error) throw result.error
-process.exitCode = result.status ?? 1
+if (result.status !== 0) process.exit(result.status ?? 1)
+
+if (platform === 'darwin') {
+  const helper = spawnSync(process.env.CC || 'cc', [
+    '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+    join(root, 'native', 'move-darwin.c'), '-o', join(output, `move-${platform}-${process.arch}`),
+  ], { stdio: 'inherit' })
+  if (helper.error) throw helper.error
+  process.exitCode = helper.status ?? 1
+}

@@ -17,7 +17,7 @@ export function apply(ctx) {
 
 async function probe(ctx, signal) {
   const tools = [
-    'roots', 'scan', 'scan_status', 'scan_cancel', 'classify', 'duplicates', 'plan', 'plan_detail', 'search',
+    'roots', 'scan', 'scan_status', 'scan_cancel', 'classify', 'duplicates', 'plan', 'plan_detail', 'history', 'undo_preview', 'search',
   ].map((suffix) => `smart_file_${suffix}`)
   const invoke = async (name, args) => {
     const tool = ctx.tools.get(`smart_file_${name}`)

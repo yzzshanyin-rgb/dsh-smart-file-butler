@@ -7,9 +7,9 @@ import { excludedNames } from './guard.js'
 import { ButlerError, errorCode } from './types.js'
 import type { PlanOptions } from './types.js'
 
-const help = `智能本地文件管家 0.1.0
+const help = `智能本地文件管家
 
-  authorize <绝对目录> [--max-depth 6] [--exclude "缓存/**"] [--share-metadata]
+  authorize <绝对目录> [--max-depth 6] [--exclude "缓存/**"] [--share-metadata] [--allow-write]
   roots
   revoke <目录ID>
   scan <目录ID> [--max-depth 6] [--include-hidden] [--hash]
@@ -34,6 +34,7 @@ const { positionals: [command, operand, ...extra], values } = parseArgs({
     'max-depth': { type: 'string' },
     exclude: { type: 'string', multiple: true },
     'share-metadata': { type: 'boolean' },
+    'allow-write': { type: 'boolean' },
     'include-hidden': { type: 'boolean' },
     hash: { type: 'boolean' },
     offset: { type: 'string' },
@@ -67,7 +68,8 @@ async function main() {
   }
   if (extra.length) throw new ButlerError('SFB_INVALID_ARGUMENT', '命令参数过多。')
   if (command === 'defaults') {
-    console.log(JSON.stringify({ excludedNames, hiddenFiles: false, mode: 'read-only', ...settings() }, null, 2))
+    const { enableAI, aiEndpoint: _endpoint, aiModel: _model, ...config } = settings()
+    console.log(JSON.stringify({ excludedNames, hiddenFiles: false, mode: 'read-only', ...config, enableAI }, null, 2))
     return
   }
   const limit = int(values.limit)
@@ -76,7 +78,7 @@ async function main() {
   try {
     let result: unknown
     switch (command) {
-      case 'authorize': result = butler.authorize(required(), int(values['max-depth']), values.exclude, values['share-metadata']); break
+      case 'authorize': result = butler.authorize(required(), int(values['max-depth']), values.exclude, values['share-metadata'], values['allow-write']); break
       case 'roots': result = butler.roots(); break
       case 'revoke': result = { revoked: butler.revoke(required()) }; break
       case 'scan': {

@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { Butler } from '../dist/butler.js'
+import { settings } from '../dist/config.js'
+import { canMove } from '../dist/guard.js'
+import { resolvedPath } from './fixture.mjs'
+
+const moveOptions = { skip: !process.env.SFB_TEST_WRITES || !canMove() }
+const subject = 'owner-1'
+
+async function fixture(t, allowWrite = true) {
+  const work = await mkdtemp(join(resolvedPath, '.sfb-test-batch-'))
+  const rootPath = join(work, 'input')
+  const outside = join(work, 'outside')
+  await Promise.all([mkdir(rootPath), mkdir(outside)])
+  const config = settings({ stateDir: join(work, 'state') })
+  const butler = new Butler(config)
+  t.after(async () => {
+    await butler.close()
+    await rm(work, { recursive: true, force: true })
+  })
+  const root = butler.authorize(rootPath, 6, [], true, allowWrite)
+  return { butler, config, root, rootPath, outside }
+}
+
+async function planned(butler, root, options) {
+  const job = butler.startScan(root.id)
+  const scan = await butler.waitForScan(job.id)
+  assert.equal(scan.status, 'completed')
+  return butler.createPlan(job.id, options)
+}
+
+function submit(butler, plan) {
+  const { token } = butler.operations.approve(plan.id, plan.digest, subject)
+  return butler.operations.start(plan.id, plan.digest, token, subject)
+}
+
+test('目录授权缺省只读，伪造审批和其他主体均无法提交', async (t) => {
+  const { butler, root, rootPath } = await fixture(t, false)
+  await writeFile(join(rootPath, '源.txt'), 'unchanged')
+  const plan = await planned(butler, root)
+  assert.throws(() => butler.operations.approve(plan.id, plan.digest, subject), { code: 'SFB_READ_ONLY_ROOT' })
+  assert.throws(() => butler.operations.start(plan.id, plan.digest, '0'.repeat(43), subject), { code: 'SFB_APPROVAL_REQUIRED' })
+  assert.equal(await readFile(join(rootPath, '源.txt'), 'utf8'), 'unchanged')
+})
+
+test('人工审批绑定主体和内容，改动需要重审，重复提交仅返回原批次', moveOptions, async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await writeFile(join(rootPath, '源.txt'), 'content')
+  const plan = await planned(butler, root)
+  const first = butler.operations.approve(plan.id, plan.digest, subject)
+  assert.throws(() => butler.operations.start(plan.id, plan.digest, first.token, 'owner-2'), { code: 'SFB_APPROVAL_REQUIRED' })
+  const edited = butler.operations.edit(plan.id, plan.digest, [{ id: plan.operations[0].id, selected: true, target: '资料/目标.txt' }])
+  assert.notEqual(plan.digest, edited.digest)
+  assert.throws(() => butler.operations.start(plan.id, plan.digest, first.token, subject), { code: 'SFB_PLAN_MISMATCH' })
+  const next = butler.operations.approve(edited.id, edited.digest, subject)
+  const batch = butler.operations.start(edited.id, edited.digest, next.token, subject)
+  assert.equal(butler.operations.start(edited.id, edited.digest, next.token, subject).id, batch.id)
+  const done = await butler.operations.wait(batch.id)
+  assert.equal(done.status, 'completed', JSON.stringify(butler.batch(batch.id)))
+  assert.equal(done.successCount, 1)
+  assert.equal(await readFile(join(rootPath, '资料', '目标.txt'), 'utf8'), 'content')
+  await assert.rejects(readFile(join(rootPath, '源.txt')), { code: 'ENOENT' })
+  const dbPath = join(config.stateDir, 'butler.sqlite3')
+  assert.ok(!(await readFile(dbPath)).includes(next.token))
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const stored = db.prepare('SELECT token_hash, batch_id FROM approvals WHERE batch_id=?').get(batch.id)
+  db.close()
+  assert.equal(stored.token_hash, createHash('sha256').update(next.token).digest('hex'))
+})
+
+test('真正执行、重启保留历史、撤销以及撤销重放防护', moveOptions, async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await writeFile(join(rootPath, '原文件.txt'), 'content')
+  const plan = await planned(butler, root)
+  const batch = submit(butler, plan)
+  assert.equal((await butler.operations.wait(batch.id)).status, 'completed')
+  assert.throws(() => submit(butler, plan), { code: 'SFB_PLAN_USED' })
+  await butler.close()
+  const restarted = new Butler(config)
+  t.after(() => restarted.close())
+  assert.equal(restarted.history()[0].id, batch.id)
+  const undo = restarted.undoPreview(batch.id)
+  assert.equal(undo.operationCount, 1)
+  assert.throws(() => restarted.operations.edit(undo.id, undo.digest, [{
+    id: undo.operations[0].id, selected: true, target: '另外.txt',
+  }]), { code: 'SFB_UNDO_CONFLICT' })
+  const inverse = submit(restarted, undo)
+  assert.equal((await restarted.operations.wait(inverse.id)).status, 'completed')
+  assert.equal(await readFile(join(rootPath, '原文件.txt'), 'utf8'), 'content')
+  assert.equal(restarted.batch(batch.id).entries[0].state, 'undone')
+  assert.equal(restarted.undoPreview(batch.id).operationCount, 0)
+})
+
+test('执行时拒绝覆盖预览后出现的目标及已变化的源，独立文件仍完成', moveOptions, async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  await Promise.all(['a.txt', 'b.txt', 'c.txt'].map((name) => writeFile(join(rootPath, name), name)))
+  const plan = await planned(butler, root)
+  await mkdir(join(rootPath, '文档'))
+  await writeFile(join(rootPath, '文档/a.txt'), '占用')
+  await writeFile(join(rootPath, 'b.txt'), '改动')
+  const batch = submit(butler, plan)
+  await butler.operations.wait(batch.id)
+  const report = butler.batch(batch.id)
+  assert.equal(report.status, 'partial')
+  assert.deepEqual(report.entries.map((entry) => entry.code), ['SFB_TARGET_EXISTS', 'SFB_FILE_CHANGED', undefined])
+  assert.equal(await readFile(join(rootPath, '文档/a.txt'), 'utf8'), '占用')
+  assert.equal(await readFile(join(rootPath, '文档/c.txt'), 'utf8'), 'c.txt')
+  await writeFile(join(rootPath, 'c.txt'), '占用原位置')
+  assert.equal(butler.undoPreview(batch.id).operations[0].conflict, 'SFB_TARGET_EXISTS')
+})
+
+test('目标父目录被换成链接时拒绝逃逸', moveOptions, async (t) => {
+  const { butler, root, rootPath, outside } = await fixture(t)
+  await writeFile(join(rootPath, 'file.txt'), 'content')
+  await mkdir(join(rootPath, '文档'))
+  const plan = await planned(butler, root)
+  await rename(join(rootPath, '文档'), join(outside, 'moved'))
+  await symlink(outside, join(rootPath, '文档'))
+  const batch = submit(butler, plan)
+  assert.equal((await butler.operations.wait(batch.id)).successCount, 0)
+  assert.equal(await readFile(join(rootPath, 'file.txt'), 'utf8'), 'content')
+  await assert.rejects(readFile(join(outside, 'file.txt')), { code: 'ENOENT' })
+})
+
+test('取消批次、过期审批和撤销根目录权限分别能阻止操作', moveOptions, async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await writeFile(join(rootPath, 'file.txt'), 'content')
+  const initial = await planned(butler, root)
+  const expired = butler.operations.approve(initial.id, initial.digest, subject)
+  const db = new DatabaseSync(join(config.stateDir, 'butler.sqlite3'))
+  db.prepare("UPDATE approvals SET data=json_set(data, '$.expiresAt', 0) WHERE token_hash=?")
+    .run(createHash('sha256').update(expired.token).digest('hex'))
+  db.close()
+  assert.throws(() => butler.operations.start(initial.id, initial.digest, expired.token, subject), { code: 'SFB_APPROVAL_EXPIRED' })
+  const batch = submit(butler, initial)
+  assert.equal(butler.operations.cancel(batch.id), true)
+  assert.equal((await butler.operations.wait(batch.id)).status, 'cancelled')
+  const next = await planned(butler, root)
+  const approved = butler.operations.approve(next.id, next.digest, subject)
+  assert.equal(butler.revoke(root.id), true)
+  assert.throws(() => butler.operations.start(next.id, next.digest, approved.token, subject), { code: 'SFB_PLAN_NOT_FOUND' })
+  assert.equal(await readFile(join(rootPath, 'file.txt'), 'utf8'), 'content')
+  assert.equal(butler.history()[0].id, batch.id)
+  assert.deepEqual(butler.history(0, 25, undefined, true), [])
+})
+
+for (const point of ['before-move', 'after-move']) {
+  test(`进程中断后只核实预备日志和磁盘状态（${point}）`, moveOptions, async (t) => {
+    const { butler, root, rootPath, config } = await fixture(t)
+    await writeFile(join(rootPath, 'file.txt'), 'content')
+    const plan = await planned(butler, root)
+    await butler.close()
+    const child = spawnSync(process.execPath, ['test/recovery-child.mjs', config.stateDir, plan.id, point], {
+      cwd: resolvedPath, encoding: 'utf8', timeout: 10_000,
+    })
+    assert.equal(child.status, 86, child.stderr)
+    const reopened = new Butler(config)
+    t.after(() => reopened.close())
+    const batch = reopened.history()[0]
+    const entry = reopened.batch(batch.id).entries[0]
+    const moved = point === 'after-move'
+    assert.equal(entry.state, moved ? 'succeeded' : 'skipped')
+    assert.ok(batch.finishedAt)
+    assert.equal(await readFile(join(rootPath, moved ? '文档/file.txt' : 'file.txt'), 'utf8'), 'content')
+    await assert.rejects(readFile(join(rootPath, moved ? 'file.txt' : '文档/file.txt')), { code: 'ENOENT' })
+  })
+}
+
+test('80 文件演示完成扫描、去重、预览、执行与恢复', moveOptions, async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  const originals = new Map()
+  const types = [
+    ['pdf', '%PDF-1.7 ', 20], ['png', 'image ', 20], ['zip', 'archive ', 10],
+    ['dmg', 'installer ', 10], ['txt', 'text ', 10],
+  ]
+  for (const [extension, prefix, total] of types) {
+    for (let index = 0; index < total; index++) originals.set(`file-${index}.${extension}`, prefix + index)
+  }
+  for (let index = 0; index < 5; index++) originals.set(`copy-${index}.png`, 'image ' + index)
+  await mkdir(join(rootPath, '文档'))
+  for (let index = 0; index < 5; index++) originals.set(`文档/file-${index}.pdf`, 'target preserved ' + index)
+  await Promise.all([...originals].map(([file, content]) => writeFile(join(rootPath, file), content)))
+  const plan = await planned(butler, root)
+  assert.equal(plan.operations.length, 80)
+  assert.equal(plan.operationCount, 70)
+  assert.equal(plan.operations.filter((op) => op.conflict === 'SFB_TARGET_EXISTS').length, 5)
+  assert.equal((await butler.duplicates(plan.scanId)).groupCount, 5)
+  const batch = submit(butler, plan)
+  const result = await butler.operations.wait(batch.id)
+  assert.equal(result.successCount, 70)
+  assert.equal(result.skippedCount, 10)
+  const reversal = submit(butler, butler.undoPreview(batch.id))
+  assert.equal((await butler.operations.wait(reversal.id)).successCount, 70)
+  for (const [file, content] of originals) assert.equal(await readFile(join(rootPath, file), 'utf8'), content)
+})

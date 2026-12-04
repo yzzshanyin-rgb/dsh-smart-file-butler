@@ -1,6 +1,6 @@
 {
   "name": "dsh-smart-file-butler",
-  "version": "0.1.0",
+  "version": "1.0.0-rc.1",
   "private": true,
   "description": "DeepSeek Harness 智能本地文件管家",
   "type": "module",
@@ -14,7 +14,8 @@
     "native",
     "scripts/build-native.mjs",
     "cordis.patch.yml",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "docs"
   ],
   "engines": {
     "node": ">=22.13.0",

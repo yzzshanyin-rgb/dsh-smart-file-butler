@@ -1,0 +1,18 @@
+.sfb-dsh-entry {
+  position: fixed;
+  inset-inline-end: 1rem;
+  inset-block-start: 3.5rem;
+  z-index: 10;
+  padding: .3rem .65rem;
+  border: 1px solid #36845c;
+  border-radius: .5rem;
+  color: #fff;
+  background: #226649;
+  text-decoration: none;
+  font: 500 .8rem/1.5 system-ui, sans-serif;
+}
+.sfb-dsh-entry:hover, .sfb-dsh-entry:focus-visible {
+  background: #154c32;
+  outline: 2px solid #93d1a9;
+  outline-offset: 2px;
+}

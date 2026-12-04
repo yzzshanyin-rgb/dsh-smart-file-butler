@@ -7,6 +7,7 @@ import { isAbsolute, join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import { Butler } from '../dist/butler.js'
 import { settings } from '../dist/config.js'
+import { verifyBrowser } from './dsh-browser.mjs'
 import { resolvedPath } from './fixture.mjs'
 
 const dsh = process.argv[2] || 'dsh'
@@ -25,7 +26,7 @@ try {
   const port = await availablePort()
   await mkdir(input)
   const butler = new Butler(settings({ stateDir }))
-  const root = butler.authorize(input, 6, [], true)
+  const root = butler.authorize(input, 6, [], true, Boolean(process.env.SFB_TEST_BROWSER))
   await butler.close()
   await writeFile(join(input, 'a.txt'), 'test only')
   await writeFile(join(input, 'b.txt'), 'test only')
@@ -51,8 +52,16 @@ try {
   }
   exit = once(host, 'exit')
   const result = await waitForReport(host, report)
-  assert.equal(result?.ok, true, JSON.stringify(result) + '\n' + log)
-  console.log(JSON.stringify({ dsh: version.stdout.trim(), mode: pack ? 'bundle' : 'overlay', ...result }))
+  const redact = (value) => value.replace(/([?&](?:token|code)=)[^&\s]+/giu, '$1[redacted]')
+  const safeLog = redact(log)
+  assert.equal(result?.ok, true, JSON.stringify(result) + '\n' + safeLog)
+  let browser
+  try {
+    if (process.env.SFB_TEST_BROWSER) browser = await verifyBrowser(port, log, input)
+  } catch (error) {
+    throw new Error(redact(error.stack || String(error)))
+  }
+  console.log(JSON.stringify({ dsh: version.stdout.trim(), mode: pack ? 'bundle' : 'overlay', ...result, browser }))
 } finally {
   if (host?.exitCode === null) host.kill('SIGTERM')
   if (exit) await exit

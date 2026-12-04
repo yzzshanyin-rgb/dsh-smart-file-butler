@@ -1,63 +1,61 @@
 # dsh-smart-file-butler
 
-面向 DeepSeek Harness 的智能本地文件管家。当前版本为 **0.1.0 开发版**，提供目录授权、扫描、规则分类、重复文件检测、元数据搜索和只读整理预览。
+面向 DeepSeek Harness 的智能本地文件管家。当前版本为 **1.0.0-rc.1**，支持目录授权、扫描、分类、查重、搜索、整理预览、人工确认、批量移动和重命名、操作历史及撤销。
 
-## 构建与验证
+## 安装
 
-需要 Node.js 22.13 或更高版本、npm 和平台 C 编译器。macOS 可使用 Xcode Command Line Tools。Linux 源码适配需要提供 `statx` 挂载标识的内核及系统头文件，以及可用的 `/proc/self/fd`。
+本地源码构建需 Node.js 22.13 或更高版本、npm 及 C 编译器。macOS 可安装 Xcode Command Line Tools。Linux 源码编译需要提供 `statx` 挂载标识的内核及系统头文件，以及可用的 `/proc/self/fd`。
 
 ```sh
 npm ci
-npm test
-npm run typecheck
-```
-
-在 DSH `0.2.2-rc.5` 中加载开发版本：
-
-```sh
+npm run build
 dsh web --patch ./cordis.dev.yml
 ```
 
-构建并安装到指定 DSH 配置：
+也可将本机编译的 Bundle 安装到已有 DSH 配置中。
 
 ```sh
 npm pack
-dsh plugin --profile web add ./dsh-smart-file-butler-0.1.0.tgz
+dsh plugin --profile web add ./dsh-smart-file-butler-1.0.0-rc.1.tgz
 dsh web
 ```
 
-归档内的原生适配器与构建机器的平台及架构绑定。在其他平台使用源码重新构建。开发版的 `package.json` 标记为私有包。
+使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。Bundle 要求 DSH **0.2.2-rc.5**。归档内原生适配器与构建机器的平台及架构绑定。
 
-## 目录授权与使用
+## 整理与撤销
 
-从本地终端显式授权一个业务目录：
+1. 在 **目录与规则** 添加需要整理的文件夹。目录默认只读。开启 **允许人工审批后整理** 可为该目录授权写入。
+2. 在 **扫描与分类** 开始扫描，查看分类依据、错误与索引结果。扫描中可取消。
+3. 在 **整理预览** 选择分类方式或命名模板。查看原路径、目标路径和冲突。可以全选、取消选择、编辑目标并保存调整。
+4. 选择 **确认执行**，核对确认框中的目录和数量。文件管家会重新核验源文件与实际目标并报告每个操作的结果。
+5. 在 **操作历史** 查看失败明细、导出 JSON 报告，或为已成功项生成撤销预览。恢复也需要确认。占用的原位置不会被覆盖。
+
+**重复文件** 使用文件大小分组和流式 SHA-256 校验。报告列出建议保留项，并按物理文件身份扣除硬链接的重复占用。索引可按文件名、分类、扩展名、目录、大小和修改时间筛选。
+
+### 从 DSH 对话发起分析
+
+授权时可单独开启 **允许 DSH 模型查看文件元数据**。例如在 DSH 中说「找出已授权下载目录中的重复文件，并给出按类型整理的预览」或「生成上一次整理的撤销预览」。在浏览器中审查并确认后执行。
+
+开启模型元数据访问时，文件名、相对路径、大小、时间及查重摘要等工具结果会进入所用的模型服务。文件正文、绝对路径和从正文生成的标题命名建议保留在本地。模型接口列表及输入见 [工具与配置](docs/implementation.md)。
+
+### 终端入口
 
 ```sh
 node dist/cli.js authorize "$HOME/Downloads" --max-depth 6 --exclude '缓存/**'
 node dist/cli.js roots
 node dist/cli.js scan <目录ID>
-node dist/cli.js classify <扫描ID>
 node dist/cli.js duplicates <扫描ID>
-node dist/cli.js plan <扫描ID>
-node dist/cli.js show-plan <计划ID>
+node dist/cli.js plan <扫描ID> --mode rename --ext jpg --template '{date}_{seq}'
 node dist/cli.js revoke <目录ID>
 ```
 
-安装包也提供 `smart-file-butler` 命令。用 `--help` 查看选项。授权默认供本地 CLI 使用。如果希望 DSH 模型可以查看文件名、相对路径、大小、时间和哈希等元数据，授权时加入 `--share-metadata`。使用云端模型时，请把这些元数据视为会随工具结果发送给当前模型服务的数据。插件只在本机读取文件签名和计算哈希，工具结果中没有文件正文或绝对路径。
+安装包提供 `smart-file-butler` 命令，可用 `--help` 查看参数。CLI 和 DSH 需使用同一状态目录。实际执行入口位于经过授权的 DSH Web 界面。
 
-启用模型元数据访问后，可以在 DSH 中输入「列出文件管家已授权的目录，按类型生成整理预览，同时检查重复文件」。模型工具支持列出目录 ID、扫描、查询与取消扫描、分类、重复检测、生成与查看预览和搜索。工具以授权 ID 寻址，目录授权由本地 CLI 管理。
+### 命名与规则
 
-重命名预览示例：
+支持 `{name}`、`{ext}`、`{date}`、`{year}`、`{month}`、`{category}`、`{seq}` 和 `{title}`。日期可取修改时间（UTC）、照片拍摄日期或文档标题中可确定的日期。目标目录也支持使用 `{category}`、`{year}`、`{month}` 和 `{date}`。对缺少拍摄元数据的文件，拍摄日期模式会跳过。支持读取 JPG、PNG、WebP 和 TIFF 的可用 EXIF。TXT、Markdown、DOCX 以及带可识别标题字段的 PDF 支持本地提取标题。
 
-```sh
-node dist/cli.js plan <扫描ID> --mode rename --ext jpg --template '{date}_{seq}'
-```
-
-`{date}`、`{year}`、`{month}` 取文件修改时间的 UTC 日期。开发版没有提取拍摄日期或文档标题。使用 `{title}` 时预览会显示跳过原因。
-
-## 自定义规则与配置
-
-`node dist/cli.js rules ./rules.json` 校验并替换规则集。单独运行 `rules` 可查看。规则按整数优先级从高到低匹配，同优先级的冲突动作会标记并跳过。可按扩展名、文件名通配式、来源子目录、文件名关键词、大小、修改时间、MIME 和文件类别筛选。
+自定义规则可按扩展名、文件名、关键词、目录、大小、修改时间、MIME 和类别匹配，动作包括移动、改名、指定类别和保留原位。优先级相同而动作不同的规则会产生冲突提示。示例可通过 `node dist/cli.js rules ./rules.json` 导入。
 
 ```json
 [
@@ -72,31 +70,27 @@ node dist/cli.js plan <扫描ID> --mode rename --ext jpg --template '{date}_{seq
 ]
 ```
 
-动作字段为 `directory`（相对目录）、`rename`（模板）、`category`（内置类别）和 `skip`。`node dist/cli.js defaults` 可查看默认排除名称与参数。插件配置可在 Cordis patch 的 `config` 中设置。
+AI 分类与命名建议默认关闭。启用后，界面仍会逐文件提示所选服务和拟发送的数据。发送只包含必要的标题或最多 800 字符片段。建议须经预览校验，服务不可用时保留离线结果。
 
-| 配置 | 默认值 |
+## 兼容性与验证
+
+| 环境 | 支持范围 |
 | --- | --- |
-| `enabled` | `true` |
-| `stateDir` | `$SFB_STATE_DIR`，否则为 `~/.dsh-smart-file-butler` |
-| `maxDepth` | `6`，0 表示仅根目录的直接子项 |
-| `maxFiles` | `100000`，含本次遍历的目录项 |
-| `planTtlSeconds` | `600` |
+| macOS Apple Silicon / DSH 0.2.2-rc.5 | 扫描、预览、整理及撤销。本机浏览器和真实文件验证通过。 |
+| Linux | 提供依赖 `statx` 和 `/proc/self/fd` 的扫描、查重与预览适配，无写入适配。 |
+| Windows | 目前只有构建及安全拒绝路径，文件系统适配待实现。 |
 
-CLI 可用 `--state-dir` 或 `SFB_STATE_DIR` 指向同一 SQLite 数据目录。授权、索引、规则及有效预览可跨重启读取。撤销授权会移除其扫描索引和预览。数据库需为当前用户私有文件，启动时检查完整性和版本。授权有效性以根目录设备号和 inode 校验。扫描拒绝链接及子挂载，跳过内置敏感位置，文件名冲突按大小写和 Unicode 规范化检查。
-
-## 验证范围
-
-| 环境 | 支持状态 |
-| --- | --- |
-| macOS Apple Silicon / Node.js 24.13.0 / DSH 0.2.2-rc.5 | 11 项本地测试通过，源码 overlay 与 Bundle 加载通过 |
-| Linux | 提供源码适配，待实际运行验收 |
-| Windows | 待实现安全文件系统适配 |
-
-DSH 冒烟测试使用独立的临时配置、SQLite 数据库和测试文件，无需模型账号。在项目根目录运行：
+写入目前支持本地、大小写不敏感且具备所需内核能力的 APFS/HFS+ 卷。跨卷、其他文件系统或无法启动系统写入沙箱时，会拒绝执行。恢复只核对状态，无法确认的项目留在历史记录中等待核实。批次不是全有或全无的事务。恢复后本插件创建的空分类目录可能仍然保留。
 
 ```sh
-node test/dsh-smoke.mjs /path/to/dsh
-node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-0.1.0.tgz"
+npm run typecheck
+npm test
+SFB_TEST_WRITES=1 npm test         # macOS，允许测试子进程启用系统沙箱
+node test/benchmark.mjs            # 10,000 文件扫描基准
+node test/cross-volume.mjs         # macOS，创建并卸载临时测试磁盘镜像
+node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.0.0-rc.1.tgz"
 ```
 
-本阶段的交付范围止于整理预览。可信人工审批、批量移动和改名、操作日志、撤销及恢复、DSH Web 管理界面属于后续验收阶段。这里只读能力指用户文件，插件会写入自己的 SQLite 状态目录。
+需要完整浏览器验证时，额外设置 `SFB_TEST_BROWSER=1`。用 `SFB_PLAYWRIGHT` 指向可用的 Playwright 模块，用 `SFB_CHROME` 指向本机 Chrome 可执行文件。该测试在独立 DSH 配置和临时目录中验证匿名请求、审批防伪、移动及撤销，无需调用模型服务。
+
+[实现、配置与验收范围](docs/implementation.md)

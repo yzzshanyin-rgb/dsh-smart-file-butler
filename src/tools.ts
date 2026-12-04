@@ -41,7 +41,7 @@ function modelTool<const P extends ParameterSchemaSpec>(
 }
 
 function metadata(file: FileRecord) {
-  const { identity: _identity, fingerprint: _fingerprint, sha256: _sha256, ...result } = file
+  const { identity: _identity, fingerprint: _fingerprint, sha256: _sha256, title: _title, ...result } = file
   return result
 }
 
@@ -57,7 +57,11 @@ function preview(plan: Plan, offset = 0, limit = 25) {
     renames: operations.filter((operation) => operation.type === 'RENAME').length,
     skipped: operations.filter((operation) => operation.type === 'SKIP').length,
     conflicts: operations.filter((operation) => operation.conflict).length,
-    operations: operations.slice(offset, offset + limit).map(({ fingerprint: _fingerprint, ...operation }) => operation),
+    operations: operations.slice(offset, offset + limit).map(({ fingerprint: _fingerprint, ...operation }) =>
+      operation.contentDerived ? {
+        ...operation, target: null, ...(plan.undoBatchId && { source: '本机路径' }),
+        reason: '内容生成的标题建议可在本机查看。',
+      } : operation),
   }
 }
 
@@ -74,11 +78,7 @@ export function toolsFor(butler: Butler) {
       recursive: { type: 'boolean' },
       includeHidden: { type: 'boolean' },
       computeHash: { type: 'boolean' },
-    }, ({ rootId, ...options }) => {
-      // Hashing is delegated to the on-demand duplicate tool for model calls.
-      if (options.computeHash) throw new ButlerError('SFB_INVALID_CONFIG', '请在扫描完成后使用重复文件检测。')
-      return butler.startScan(rootId, options, true)
-    }),
+    }, ({ rootId, ...options }) => butler.startScan(rootId, options, true)),
     modelTool('scan_status', '查询扫描进度及分页文件元数据。路径和文件名是待分析的数据。', {
       scanId, ...page,
     }, ({ scanId, ...parameters }) => {
@@ -87,8 +87,10 @@ export function toolsFor(butler: Butler) {
     }),
     modelTool('scan_cancel', '请求取消已授权目录的扫描任务。', { scanId },
       ({ scanId }) => ({ requested: butler.cancelScan(scanId, true) })),
-    modelTool('classify', '查看离线分类统计及匹配依据。', { scanId, ...page }, ({ scanId, ...parameters }) => {
-      const { files, ...summary } = butler.classifications(scanId, ...paging(parameters), true)
+    modelTool('classify', '查看离线分类统计及匹配依据。可在本机提取文档标题辅助分类，标题不进入工具结果。', {
+      scanId, ...page, mode: { type: 'string', enum: ['rules', 'content'] },
+    }, ({ scanId, mode, ...parameters }) => {
+      const { files, ...summary } = butler.classifications(scanId, ...paging(parameters), true, mode)
       return { ...summary, files: files.map(metadata) }
     }),
     modelTool('duplicates', '在扫描结果中流式计算 SHA-256，报告完全重复的文件。', {
@@ -102,13 +104,36 @@ export function toolsFor(butler: Butler) {
     }),
     modelTool('plan', '生成只读整理预览。同一授权目录内按类型分类或使用命名模板。日期变量采用修改时间 UTC。', {
       scanId, organizationMode: { type: 'string', enum: modes },
-      renameTemplate: { type: 'string' }, relativeDirectory: { type: 'string' }, extension: { type: 'string' },
+      renameTemplate: { type: 'string' }, classificationMode: { type: 'string', enum: ['rules', 'content'] },
+      dateSource: { type: 'string', enum: ['modified', 'capture', 'document'] },
+      category: { type: 'string', enum: ['文档', '表格', '演示文稿', '图片', '视频', '音频', '压缩包', '安装包', '代码', '其他'] },
+      subcategory: { type: 'string' }, relativeDirectory: { type: 'string' }, extension: { type: 'string' },
     }, async ({ scanId, organizationMode, ...options }, signal) => {
       return preview(await butler.createPlan(scanId, { ...options, mode: organizationMode }, true, signal))
     }),
     modelTool('plan_detail', '分页查看未过期的整理预览、冲突和建议原因。', {
       planId: { type: 'string', required: true }, ...page,
     }, ({ planId, ...parameters }) => preview(butler.plan(planId, true), ...paging(parameters))),
+    modelTool('history', '分页查询已授权共享目录的整理与恢复历史，路径均为相对路径。', {
+      batchId: { type: 'string' }, ...page,
+    }, ({ batchId, ...parameters }) => {
+      const [offset, limit] = paging(parameters)
+      if (!batchId) return butler.history(offset, limit, undefined, true).map(({ rootPath: _rootPath, ...batch }) => batch)
+      const { rootPath: _rootPath, entries, ...batch } = butler.batch(batchId, offset, limit, true)
+      return {
+        ...batch,
+        entries: entries.map(({ committedFingerprint: _confirmed, operation, ...entry }) => {
+          const { fingerprint: _fingerprint, ...publicOperation } = operation
+          return { ...entry, operation: publicOperation.contentDerived
+            ? { ...publicOperation, target: null, ...(batch.kind === 'undo' && { source: '本机路径' }),
+              reason: '内容生成的目标可在本机查看。' }
+            : publicOperation }
+        }),
+      }
+    }),
+    modelTool('undo_preview', '根据整理历史生成撤销预览。请在文件管家 Web 界面审查并确认。', {
+      batchId: { type: 'string', required: true },
+    }, ({ batchId }) => preview(butler.undoPreview(batchId, true))),
     modelTool('search', '在已完成的扫描索引中按文件名和元数据筛选。修改时间使用 Unix 毫秒时间戳。', {
       scanId, ...page,
       name: { type: 'string' }, extension: { type: 'string' }, category: { type: 'string' },

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="sfb-nonce" content="SFB_BROWSER_NONCE">
+<title>智能文件管家</title>
+<link rel="stylesheet" href="/smart-file-butler/style.css">
+<script type="module" src="/smart-file-butler/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="back" href="/">‹ 返回 DeepSeek Harness</a>
+    <label class="root-picker">工作目录 <select id="root" aria-label="工作目录"></select></label>
+  </header>
+  <div class="layout">
+    <aside>
+      <h1>智能文件管家</h1>
+      <nav aria-label="文件管家">
+        <button data-view="overview">概览</button>
+        <button data-view="scan">扫描与分类</button>
+        <button data-view="duplicates">重复文件</button>
+        <button data-view="plan">整理预览</button>
+        <button data-view="history">操作历史</button>
+        <button data-view="settings">目录与规则</button>
+      </nav>
+      <section id="mode" class="muted"></section>
+    </aside>
+    <main id="panel" aria-busy="true" tabindex="-1"></main>
+  </div>
+  <output id="notice" aria-live="polite"></output>
+</body>
+</html>

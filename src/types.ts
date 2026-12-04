@@ -6,7 +6,16 @@ export interface Settings {
   maxDepth: number
   maxFiles: number
   planTtlSeconds: number
+  historyRetentionDays: number
+  uiEnabled: boolean
+  enableAI: boolean
+  aiEndpoint: string
+  aiModel: string
+  logLevel: LogLevel
 }
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
+export type Log = (level: LogLevel, event: string, details: object) => void
 
 export interface Root {
   id: string
@@ -15,14 +24,17 @@ export interface Root {
   maxDepth: number
   exclude: string[]
   shareMetadata: boolean
+  allowWrite?: boolean
+  revision?: string
 }
 
 export interface Classification {
   category: Category
   mimeType: string
-  method: 'signature' | 'extension' | 'unknown'
+  method: 'signature' | 'extension' | 'unknown' | 'content' | 'ai'
   confidence: number
   reason: string
+  subcategory?: string
 }
 
 export interface FileRecord {
@@ -39,6 +51,9 @@ export interface FileRecord {
   fingerprint: string
   classification: Classification | null
   sha256?: string
+  title?: string
+  captureDate?: string
+  documentDate?: string
 }
 
 export type ScanStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
@@ -85,6 +100,10 @@ export interface Rule {
 
 export interface PlanOptions {
   mode?: 'category' | 'rename' | 'combined'
+  classificationMode?: 'rules' | 'content'
+  dateSource?: 'modified' | 'capture' | 'document'
+  category?: Category
+  subcategory?: string
   renameTemplate?: string
   relativeDirectory?: string
   extension?: string
@@ -102,6 +121,8 @@ export interface Operation {
   size: number
   conflict?: string
   selected: boolean
+  reversesId?: string
+  contentDerived?: boolean
 }
 
 export interface Plan {
@@ -116,6 +137,51 @@ export interface Plan {
   warnings: string[]
   operations: Operation[]
   digest: string
+  undoBatchId?: string
+}
+
+
+export type OperationState = 'pending' | 'prepared' | 'succeeded' | 'failed' | 'skipped' | 'needs_recovery' | 'undone'
+export type BatchState = 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
+
+export interface JournalEntry {
+  operation: Operation
+  state: OperationState
+  startedAt?: number
+  finishedAt?: number
+  committedFingerprint?: string
+  code?: string
+  undoneAt?: number
+}
+
+export interface Batch {
+  id: string
+  planId: string
+  planDigest: string
+  scanId: string
+  rootId: string
+  rootPath: string
+  ruleVersion: string
+  kind: 'organize' | 'undo'
+  reversesBatchId?: string
+  startedAt: number
+  finishedAt?: number
+  status: BatchState
+  operationCount: number
+  successCount: number
+  failedCount: number
+  skippedCount: number
+  recoveryCount: number
+}
+
+export interface Approval {
+  tokenHash: string
+  planId: string
+  planDigest: string
+  ownerId: string
+  rootId: string
+  createdAt: number
+  expiresAt: number
 }
 
 export class ButlerError extends Error {
@@ -131,6 +197,8 @@ export function errorCode(error: unknown): string {
     case 'EPERM': case 'EACCES': return 'SFB_PERMISSION_DENIED'
     case 'ELOOP': return 'SFB_SYMLINK_DENIED'
     case 'ENOENT': return 'SFB_SOURCE_NOT_FOUND'
+    case 'EEXIST': return 'SFB_TARGET_EXISTS'
+    case 'EXDEV': return 'SFB_CROSS_VOLUME_UNSUPPORTED'
     case 'EINVAL': case 'ENOTDIR': return 'SFB_FILE_CHANGED'
     default: return 'SFB_INTERNAL_ERROR'
   }

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, extname, posix } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
-import { matches, rename, validateTemplate } from './classification.js'
+import { contentClassification, directoryFor, documentDate, matches, rename, validateDirectoryTemplate, validateTemplate } from './classification.js'
 import { parts } from './guard.js'
 import type { Guard } from './guard.js'
 import { ButlerError, errorCode } from './types.js'
@@ -85,6 +85,19 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
   }
   try {
     guard.verify(root, file)
+    const captures = options.dateSource === 'capture'
+    const needsTitle = options.classificationMode === 'content' || options.dateSource === 'document' ||
+      options.subcategory || options.renameTemplate?.includes('{title}') ||
+      rules.some((rule) => rule.enabled !== false && rule.action.rename?.includes('{title}'))
+    if (captures || needsTitle) {
+      const { title, captureDate } = guard.metadata(root, file)
+      file = { ...file, title, captureDate, documentDate: documentDate(title) }
+      if (options.classificationMode === 'content' || options.subcategory) file.classification = contentClassification(file)
+    }
+    if ((options.category && options.category !== file.classification?.category) ||
+        (options.subcategory && options.subcategory !== file.classification?.subcategory)) {
+      return skip(operation, '超出本次预览的文件分类。')
+    }
     const hits = rules.filter((rule) => matches(file, rule))
     const first = hits[0]
     if (first && hits.some((rule) => rule.priority === first.priority && digest(rule.action) !== digest(first.action))) {
@@ -98,11 +111,19 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
     let directory = options.relativeDirectory ?? first?.action.directory
     const reason = first ? `规则「${first.name}」${hits.length > 1 ? '优先于其他匹配规则' : ''}` : operation.reason
     if (directory === undefined) {
-      if (mode !== 'rename' && category !== '其他') directory = category
+      if (mode !== 'rename' && category !== '其他') {
+        const subcategory = !first && file.classification?.subcategory
+        directory = subcategory ? posix.join(category, subcategory) : category
+      }
       else if (template || mode === 'rename') directory = directoryName(file.relativePath)
       else return skip(operation, '文件类型未知，保留原位置。')
     }
-    const name = template ? rename(file, template, category, sequence) : file.name
+    const usesDate = /\{(?:year|month|date)\}/u.test(directory) || /\{(?:year|month|date)\}/u.test(template ?? '')
+    directory = directoryFor(directory, file, category, options.dateSource)
+    if (template?.includes('{title}') || (options.dateSource === 'document' && usesDate)) {
+      operation.contentDerived = true
+    }
+    const name = template ? rename(file, template, category, sequence, options.dateSource) : file.name
     const target = directory ? `${directory}/${name}` : name
     if (target === file.relativePath) return skip(operation, '已处于目标位置。')
 
@@ -136,7 +157,10 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
     return {
       ...operation, target: candidate, selected: true,
       type: directoryName(candidate) === directoryName(file.relativePath) ? 'RENAME' : 'MOVE',
-      reason: template && /\{(?:date|year|month)\}/u.test(template) ? `${reason}；日期取自文件修改时间（UTC）` : reason,
+      reason: usesDate
+        ? `${reason}；日期取自${options.dateSource === 'capture' ? '图片拍摄元数据' :
+          options.dateSource === 'document' ? '文档标题' : '文件修改时间（UTC）'}`
+        : reason,
     }
   } catch (error) {
     return skip(operation, error instanceof ButlerError ? error.message : '无法校验文件或目标目录。', errorCode(error))
@@ -149,7 +173,7 @@ export async function planFor(
 ): Promise<Plan> {
   if (options.renameTemplate !== undefined) validateTemplate(options.renameTemplate)
   if (options.relativeDirectory !== undefined) {
-    parts(options.relativeDirectory, true)
+    validateDirectoryTemplate(options.relativeDirectory)
     if (guard.excluded(root, options.relativeDirectory, true)) {
       throw new ButlerError('SFB_PATH_ESCAPE', '目标目录位于排除范围。')
     }
@@ -178,4 +202,62 @@ export async function planFor(
     operations,
   }
   return { ...content, digest: digest(content) }
+}
+
+export interface PlanEdit {
+  id: string
+  selected: boolean
+  target?: string
+}
+
+export function sealPlan(content: Omit<Plan, 'digest'>): Plan {
+  return { ...content, digest: digest(content) }
+}
+
+export function editPlan(guard: Guard, root: Root, plan: Plan, edits: PlanEdit[]): Plan {
+  const changes = new Map(edits.map((edit) => [edit.id, edit]))
+  const targets = new Targets(guard, root)
+  const operations = plan.operations.map((operation): Operation => {
+    const edit = changes.get(operation.id)
+    if (!edit && !operation.selected) return operation
+    if (edit) changes.delete(edit.id)
+    const target = edit?.target ?? operation.target
+    const wanted = edit?.selected ?? operation.selected
+    if (!wanted) return { ...operation, selected: false }
+    if (!target || target === operation.source) {
+      return skip(operation, '未选择不同的目标位置。')
+    }
+    const candidate = { ...operation, target }
+    try {
+      parts(target, true)
+      if (guard.excluded(root, target, true)) {
+        throw new ButlerError('SFB_PATH_ESCAPE', '目标位于排除目录。')
+      }
+      if (guard.status(root, operation.source) !== operation.fingerprint) {
+        throw new ButlerError('SFB_FILE_CHANGED', '源文件已变化，请重新扫描。', true)
+      }
+      const collision = targets.check(target) || targets.plannedConflict(target)
+      if (collision) return skip(candidate, '目标路径冲突。', 'SFB_TARGET_EXISTS')
+      targets.reserve(target)
+      const { conflict: _conflict, ...clean } = candidate
+      return {
+        ...clean, selected: true,
+        type: directoryName(target) === directoryName(operation.source) ? 'RENAME' : 'MOVE',
+        reason: edit?.target !== undefined ? '用户调整的目标路径' : clean.reason,
+      }
+    } catch (error) {
+      return skip(candidate, error instanceof ButlerError ? error.message : '无法验证目标路径。', errorCode(error))
+    }
+  })
+  if (changes.size) throw new ButlerError('SFB_PLAN_MISMATCH', '操作不属于当前计划。')
+  const { digest: _old, ...content } = plan
+  return sealPlan({
+    ...content, operations,
+    operationCount: operations.filter((operation) => operation.selected).length,
+    totalBytes: operations.reduce((sum, operation) => sum + (operation.selected ? operation.size : 0), 0),
+  })
+}
+
+export function targetCollision(guard: Guard, root: Root, path: string) {
+  return new Targets(guard, root).check(path)
 }
