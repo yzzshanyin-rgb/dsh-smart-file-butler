@@ -29,7 +29,7 @@ dsh plugin --profile web add ./dsh-smart-file-butler-1.0.0-rc.1.tgz
 dsh web
 ```
 
-使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。Bundle 要求 DSH **0.2.2-rc.5**。npm 发布包只包含 macOS Apple Silicon 原生适配器。Linux 用户可按上面的源码方式加载只读版。
+使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。Bundle 要求 DSH **0.2.2-rc.5**。npm 发布包只包含 macOS Apple Silicon 原生适配器。Linux 用户从源码加载只读版时，用 `npm ci --force` 安装锁定的开发依赖，再执行 `npm run build` 和上面的 Cordis overlay 命令。
 
 ## 整理与撤销
 
