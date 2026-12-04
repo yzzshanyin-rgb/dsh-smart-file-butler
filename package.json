@@ -1,0 +1,51 @@
+{
+  "name": "dsh-smart-file-butler",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DeepSeek Harness 智能本地文件管家",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "smart-file-butler": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "native",
+    "scripts/build-native.mjs",
+    "cordis.patch.yml",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-native.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "node-api-headers": "1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3",
+    "@deepseek-ai/dsh-tools": "0.0.1-rc.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  }
+}

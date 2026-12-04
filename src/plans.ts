@@ -1,0 +1,181 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { dirname, extname, posix } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
+import { matches, rename, validateTemplate } from './classification.js'
+import { parts } from './guard.js'
+import type { Guard } from './guard.js'
+import { ButlerError, errorCode } from './types.js'
+import type { FileRecord, Operation, Plan, PlanOptions, Root, Rule, Scan } from './types.js'
+
+const collisionKey = (value: string) => value.normalize('NFC').toLowerCase()
+const directoryName = (path: string) => dirname(path) === '.' ? '' : dirname(path)
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
+class Targets {
+  readonly #cache = new Map<string, Map<string, string[]>>()
+  readonly #reserved = new Map<string, { path: string; directory: boolean }>()
+
+  constructor(readonly guard: Guard, readonly root: Root) {}
+
+  check(target: string): string | undefined {
+    let directory = ''
+    const components = parts(target, true)
+    for (const [index, name] of components.entries()) {
+      const matches = this.children(directory).get(collisionKey(name))
+      if (!matches?.length) return
+      if (index === components.length - 1) return 'SFB_TARGET_EXISTS'
+      if (matches.length !== 1 || matches[0] !== name) return 'SFB_TARGET_EXISTS'
+      directory = posix.join(directory, name)
+    }
+  }
+
+  plannedConflict(target: string) {
+    const components = parts(target, true)
+    let path = ''
+    for (const [index, name] of components.entries()) {
+      path = posix.join(path, name)
+      const reserved = this.#reserved.get(collisionKey(path))
+      if (!reserved) return
+      if (index === components.length - 1) return 'leaf'
+      if (!reserved.directory || reserved.path !== path) return 'ancestor'
+    }
+  }
+
+  reserve(target: string) {
+    const components = parts(target, true)
+    let path = ''
+    for (const [index, name] of components.entries()) {
+      path = posix.join(path, name)
+      this.#reserved.set(collisionKey(path), { path, directory: index < components.length - 1 })
+    }
+  }
+
+  private children(path: string) {
+    const saved = this.#cache.get(path)
+    if (saved) return saved
+    const entries = this.guard.list(this.root, path, 100_000)
+    if (entries.truncated) {
+      throw new ButlerError('SFB_TARGET_UNVERIFIED', '目标目录过大，暂无法确认冲突。')
+    }
+    const names = new Map<string, string[]>()
+    for (const [name, kind] of entries) {
+      if (kind === 'error') throw new ButlerError('SFB_TARGET_UNVERIFIED', '目标目录包含无法识别的路径。')
+      const key = collisionKey(name)
+      const same = names.get(key) ?? []
+      same.push(name)
+      names.set(key, same)
+    }
+    this.#cache.set(path, names)
+    return names
+  }
+}
+
+function skip(operation: Operation, reason: string, conflict?: string): Operation {
+  return { ...operation, selected: false, type: 'SKIP', reason, ...(conflict ? { conflict } : {}) }
+}
+
+function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOptions, sequence: number, guard: Guard, targets: Targets): Operation {
+  const operation: Operation = {
+    id: randomUUID(), fileId: file.id, source: file.relativePath, target: null,
+    type: 'SKIP', reason: file.classification?.reason ?? '', confidence: file.classification?.confidence ?? 0,
+    fingerprint: file.fingerprint, size: file.size, selected: false,
+  }
+  if (options.extension && file.extension !== options.extension.replace(/^\./u, '').toLowerCase()) {
+    return skip(operation, '超出本次预览的文件类型。')
+  }
+  try {
+    guard.verify(root, file)
+    const hits = rules.filter((rule) => matches(file, rule))
+    const first = hits[0]
+    if (first && hits.some((rule) => rule.priority === first.priority && digest(rule.action) !== digest(first.action))) {
+      return skip(operation, `同优先级规则动作冲突（${hits.filter((rule) => rule.priority === first.priority).map((rule) => rule.name).join('、')}）。`, 'SFB_RULE_CONFLICT')
+    }
+    if (first?.action.skip) return skip(operation, `规则「${first.name}」要求保留原位置。`)
+
+    const category = first?.action.category ?? file.classification?.category ?? '其他'
+    const template = first?.action.rename ?? options.renameTemplate
+    const mode = options.mode ?? 'category'
+    let directory = options.relativeDirectory ?? first?.action.directory
+    const reason = first ? `规则「${first.name}」${hits.length > 1 ? '优先于其他匹配规则' : ''}` : operation.reason
+    if (directory === undefined) {
+      if (mode !== 'rename' && category !== '其他') directory = category
+      else if (template || mode === 'rename') directory = directoryName(file.relativePath)
+      else return skip(operation, '文件类型未知，保留原位置。')
+    }
+    const name = template ? rename(file, template, category, sequence) : file.name
+    const target = directory ? `${directory}/${name}` : name
+    if (target === file.relativePath) return skip(operation, '已处于目标位置。')
+
+    const identifyTarget = (candidate: string) => {
+      parts(candidate, true)
+      if (guard.excluded(root, candidate, true)) {
+        throw new ButlerError('SFB_PATH_ESCAPE', '目标位于排除目录。')
+      }
+      return targets.check(candidate)
+    }
+    const baseTarget = target
+    operation.target = baseTarget
+    const existing = identifyTarget(baseTarget)
+    if (existing) return skip(operation, '目标名称已被占用。', existing)
+    const proposed = targets.plannedConflict(baseTarget)
+    if (proposed === 'ancestor' || (proposed === 'leaf' && !template)) {
+      return skip(operation, '目标与同一计划中的其他文件或目录冲突。', 'SFB_TARGET_EXISTS')
+    }
+    let candidate = baseTarget
+    if (proposed === 'leaf') {
+      const extension = extname(name)
+      const stem = extension ? name.slice(0, -extension.length) : name
+      let number = 2
+      for (; number <= 1000; number++) {
+        candidate = posix.join(directory, `${stem}_${number}${extension}`)
+        if (!targets.plannedConflict(candidate) && !identifyTarget(candidate)) break
+      }
+      if (number > 1000) return skip(operation, '无法分配唯一的文件名。', 'SFB_TARGET_EXISTS')
+    }
+    targets.reserve(candidate)
+    return {
+      ...operation, target: candidate, selected: true,
+      type: directoryName(candidate) === directoryName(file.relativePath) ? 'RENAME' : 'MOVE',
+      reason: template && /\{(?:date|year|month)\}/u.test(template) ? `${reason}；日期取自文件修改时间（UTC）` : reason,
+    }
+  } catch (error) {
+    return skip(operation, error instanceof ButlerError ? error.message : '无法校验文件或目标目录。', errorCode(error))
+  }
+}
+
+export async function planFor(
+  guard: Guard, root: Root, scan: Scan, files: FileRecord[], rules: Rule[],
+  options: PlanOptions, ttl: number, check: () => void,
+): Promise<Plan> {
+  if (options.renameTemplate !== undefined) validateTemplate(options.renameTemplate)
+  if (options.relativeDirectory !== undefined) {
+    parts(options.relativeDirectory, true)
+    if (guard.excluded(root, options.relativeDirectory, true)) {
+      throw new ButlerError('SFB_PATH_ESCAPE', '目标目录位于排除范围。')
+    }
+  }
+  if (options.mode === 'rename' && !options.renameTemplate && !rules.some((rule) => rule.enabled !== false && rule.action.rename)) {
+    throw new ButlerError('SFB_INVALID_TEMPLATE', '重命名需要模板或已启用的重命名规则。')
+  }
+
+  const targets = new Targets(guard, root)
+  const operations: Operation[] = []
+  for (const [index, file] of files.entries()) {
+    if (index % 64 === 0) {
+      await setImmediate()
+      check()
+    }
+    operations.push(proposal(root, file, rules, options, index + 1, guard, targets))
+  }
+  check()
+  const createdAt = Date.now()
+  const content = {
+    id: randomUUID(), rootId: root.id, scanId: scan.id, ruleVersion: digest(rules),
+    createdAt, expiresAt: createdAt + ttl * 1000,
+    operationCount: operations.filter((operation) => operation.selected).length,
+    totalBytes: operations.reduce((total, operation) => total + (operation.selected ? operation.size : 0), 0),
+    warnings: scan.status === 'partial' ? ['扫描结果不完整，本预览仅包含已成功读取的文件。'] : [],
+    operations,
+  }
+  return { ...content, digest: digest(content) }
+}

@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, link, writeFile } from 'node:fs/promises'
+import { resolvedPath } from './fixture.mjs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout } from 'node:timers/promises'
+import { Butler } from '../dist/butler.js'
+import { classify } from '../dist/classification.js'
+import { settings } from '../dist/config.js'
+import { toolsFor } from '../dist/tools.js'
+
+async function fixture(t, overrides = {}) {
+  const work = await mkdtemp(join(resolvedPath, '.sfb-test-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const config = settings({ ...overrides, stateDir: join(work, 'state') })
+  const rootPath = join(work, '整理 资料')
+  const outside = join(work, '隔离测试')
+  await Promise.all([mkdir(rootPath), mkdir(outside)])
+  const butler = new Butler(config)
+  t.after(() => butler.close())
+  return { config, rootPath, outside, butler }
+}
+
+async function scan(butler, root, options) {
+  const job = butler.startScan(root.id, options)
+  assert.equal(job.status, 'pending')
+  return butler.waitForScan(job.id)
+}
+
+test('文件签名优先，未知扩展名保持未分类', () => {
+  assert.equal(classify('wrong.jpg', Buffer.from('%PDF-1.7')).mimeType, 'application/pdf')
+  assert.equal(classify('sheet.xlsx', Buffer.from('504b0304', 'hex')).category, '表格')
+  assert.equal(classify('unknown.abc', Buffer.alloc(0)).method, 'unknown')
+})
+
+test('扫描 Unicode 路径、深度、排除目录、隐藏文件和符号链接', async (t) => {
+  const { rootPath, outside, butler } = await fixture(t)
+  for (const dir of ['素材', '忽略', '.git']) await mkdir(join(rootPath, dir))
+  await writeFile(join(rootPath, '素材', '图 片.txt'), 'text')
+  await writeFile(join(rootPath, '忽略', '忽略.txt'), 'text')
+  await writeFile(join(rootPath, '.git', 'readme.txt'), 'text')
+  await writeFile(join(rootPath, '.隐私'), 'hidden')
+  await writeFile(join(rootPath, '.env.local'), 'secret')
+  await writeFile(join(outside, '外部.txt'), 'outside')
+  await symlink(outside, join(rootPath, '链接'))
+  await symlink(join(outside, '外部.txt'), join(rootPath, '链接文件'))
+  const root = butler.authorize(rootPath, 3, ['忽略'])
+  const shallow = await scan(butler, root, { recursive: false })
+  assert.deepEqual([shallow.files, shallow.directories], [0, 1])
+  const finished = await scan(butler, root, { includeHidden: true })
+  assert.equal(finished.status, 'completed')
+  assert.deepEqual(butler.status(finished.id, false, 0, 20).entries.map((entry) => entry.relativePath),
+    ['.隐私', '素材', '素材/图 片.txt'])
+  assert.equal(finished.skipped, 5)
+  assert.throws(() => butler.authorize('/'), { code: 'SFB_PATH_ESCAPE' })
+  assert.throws(() => butler.authorize(resolvedPath + '/missing'), { code: 'ENOENT' })
+})
+
+test('授权仅在本机可见，显式共享后模型只能取得相对路径', async (t) => {
+  const { rootPath, outside, butler } = await fixture(t)
+  const local = butler.authorize(rootPath)
+  const shared = butler.authorize(outside, 4, [], true)
+  await writeFile(join(outside, 'share.txt'), 'do not send this text to the model')
+  const result = await scan(butler, shared)
+  const registry = Object.fromEntries(toolsFor(butler).map((tool) => [tool.name, tool]))
+  const invoke = (name, args) => registry[`smart_file_${name}`].execute(args, { signal: new AbortController().signal })
+  assert.deepEqual(await invoke('roots', {}), { ok: true, data: [{ id: shared.id, maxDepth: 4 }] })
+  assert.equal((await invoke('scan', { rootId: local.id })).error.code, 'SFB_ROOT_NOT_AUTHORIZED')
+  assert.equal((await invoke('plan_detail', { planId: '伪造' })).error.code, 'SFB_PLAN_NOT_FOUND')
+  const status = await invoke('scan_status', { scanId: result.id })
+  assert.equal(status.data.entries[0].relativePath, 'share.txt')
+  assert.ok(!JSON.stringify(status).includes(outside))
+  assert.ok(!JSON.stringify(status).includes('do not send'))
+  assert.ok(!Object.keys(registry).some((name) => /apply|undo$|authorize|revoke/.test(name)))
+})
+
+test('授权目录被替换时拒绝读取，授权撤销使原记录和预览失效', async (t) => {
+  const { rootPath, outside, butler } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  await writeFile(join(rootPath, 'sample.txt'), 'one')
+  const first = await scan(butler, root)
+  const plan = await butler.createPlan(first.id)
+  await rename(rootPath, join(outside, 'moved'))
+  await mkdir(rootPath)
+  await writeFile(join(rootPath, 'new.txt'), 'two')
+  const changed = await scan(butler, root)
+  assert.equal(changed.status, 'failed')
+  assert.equal(changed.warnings[0].code, 'SFB_ROOT_NOT_AUTHORIZED')
+  assert.equal(butler.revoke(root.id), true)
+  assert.throws(() => butler.startScan(root.id), { code: 'SFB_ROOT_NOT_AUTHORIZED' })
+  assert.throws(() => butler.status(first.id), { code: 'SFB_SCAN_NOT_FOUND' })
+  assert.throws(() => butler.plan(plan.id), { code: 'SFB_PLAN_NOT_FOUND' })
+})
+
+test('跨进程连接可取消扫描，数量限制会标明结果不完整', async (t) => {
+  const { rootPath, config, butler } = await fixture(t, { maxFiles: 2 })
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) await writeFile(join(rootPath, name), name)
+  const root = butler.authorize(rootPath)
+  const observer = new Butler(config)
+  t.after(() => observer.close())
+  const pending = butler.startScan(root.id)
+  assert.equal(observer.cancelScan(pending.id), true)
+  assert.equal((await butler.waitForScan(pending.id)).status, 'cancelled')
+  assert.equal(observer.status(pending.id).files, 0)
+  const partial = await scan(butler, root)
+  assert.equal(partial.status, 'partial')
+  assert.equal(partial.limited, true)
+  assert.equal(partial.files, 2)
+})
+
+test('预览展示冲突、拒绝路径逃逸，并始终保持原文件状态', async (t) => {
+  const { rootPath, outside, butler } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  await mkdir(join(rootPath, '文档'))
+  await writeFile(join(rootPath, '文档', 'REPORT.PDF'), '%PDF-existing')
+  await writeFile(join(rootPath, 'report.pdf'), '%PDF-new')
+  await writeFile(join(rootPath, 'rename.txt'), 'original')
+  await writeFile(join(rootPath, 'empty.unknown'), '')
+  await symlink(outside, join(rootPath, 'redirect'))
+  const finished = await scan(butler, root)
+  const standard = await butler.createPlan(finished.id)
+  const bySource = Object.fromEntries(standard.operations.map((op) => [op.source, op]))
+  assert.equal(bySource['report.pdf'].conflict, 'SFB_TARGET_EXISTS')
+  assert.equal(bySource['empty.unknown'].type, 'SKIP')
+  assert.equal(bySource['rename.txt'].target, '文档/rename.txt')
+  await assert.rejects(butler.createPlan(finished.id, { relativeDirectory: '../outside' }), { code: 'SFB_PATH_ESCAPE' })
+  await assert.rejects(butler.createPlan(finished.id, { relativeDirectory: '/outside' }), { code: 'SFB_PATH_ESCAPE' })
+  const linkPlan = await butler.createPlan(finished.id, { relativeDirectory: 'redirect/inside' })
+  assert.ok(linkPlan.operations.every((op) => op.type === 'SKIP' && op.conflict === 'SFB_SYMLINK_DENIED'))
+  await writeFile(join(rootPath, 'rename.txt'), 'external edit')
+  const stale = await butler.createPlan(finished.id, { mode: 'rename', renameTemplate: '{date}_{seq}' })
+  assert.equal(stale.operations.find((op) => op.source === 'rename.txt').conflict, 'SFB_FILE_CHANGED')
+  assert.match(stale.operations.find((op) => op.source === 'report.pdf').target, /^\d{4}-\d{2}-\d{2}_\d+\.pdf$/)
+  assert.equal(await readFile(join(rootPath, '文档', 'REPORT.PDF'), 'utf8'), '%PDF-existing')
+  assert.deepEqual(await readdir(outside), [])
+})
+
+test('规则优先级、并列冲突、保留扩展名与命名校验', async (t) => {
+  const { rootPath, butler } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  await writeFile(join(rootPath, '一.txt'), 'one')
+  await writeFile(join(rootPath, '二.txt'), 'two')
+  const finished = await scan(butler, root)
+  const first = { id: 'one', name: '最高优先级', priority: 5, when: { extensions: ['.txt'] }, action: { rename: '新名字' } }
+  const second = { id: 'two', name: '另一个规则', priority: 1, when: {}, action: { directory: '其他分类' } }
+  butler.setRules([first, second])
+  const plan = await butler.createPlan(finished.id, { mode: 'rename' })
+  assert.deepEqual(plan.operations.map((op) => op.target), ['新名字.txt', '新名字_2.txt'])
+  assert.ok(plan.operations.every((op) => op.reason.includes('优先')))
+  butler.setRules([first, { ...second, priority: 5 }])
+  assert.ok((await butler.createPlan(finished.id)).operations.every((op) => op.conflict === 'SFB_RULE_CONFLICT'))
+  assert.throws(() => butler.setRules([{ ...first, action: { directory: 'CON' } }]), { code: 'SFB_PATH_ESCAPE' })
+  assert.equal(butler.rules().length, 2)
+  await assert.rejects(butler.createPlan(finished.id, { renameTemplate: '../{name}' }), { code: 'SFB_INVALID_TEMPLATE' })
+})
+
+test('重复文件流式哈希排除同大小不同内容，硬链接不计重复空间', async (t) => {
+  const { rootPath, butler } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  const content = Buffer.alloc(3 * 65536, 8)
+  await writeFile(join(rootPath, 'A.bin'), content)
+  await writeFile(join(rootPath, 'B.bin'), content)
+  await writeFile(join(rootPath, 'C.bin'), Buffer.alloc(content.length, 7))
+  await link(join(rootPath, 'A.bin'), join(rootPath, 'hard.bin'))
+  const finished = await scan(butler, root)
+  const result = await butler.duplicates(finished.id)
+  assert.equal(result.failed, 0, JSON.stringify(result.warnings))
+  assert.equal(result.groupCount, 1)
+  assert.deepEqual(result.groups[0].paths, ['A.bin', 'B.bin', 'hard.bin'])
+  assert.equal(result.groups[0].redundantBytes, content.length)
+  await writeFile(join(rootPath, 'B.bin'), content.subarray(1))
+  const updated = await butler.duplicates(finished.id)
+  assert.equal(updated.failed, 1)
+  assert.equal(updated.warnings[0].code, 'SFB_FILE_CHANGED')
+  assert.equal(updated.groups[0].redundantBytes, 0)
+})
+
+test('SQLite 重启后保留目录、索引、规则和有效计划，过期计划不可读取', async (t) => {
+  const { rootPath, config, butler } = await fixture(t, { planTtlSeconds: 1 })
+  const root = butler.authorize(rootPath)
+  await writeFile(join(rootPath, 'sample.txt'), 'persistent')
+  const finished = await scan(butler, root, { computeHash: true })
+  const plan = await butler.createPlan(finished.id)
+  await butler.close()
+  const restored = new Butler(config)
+  t.after(() => restored.close())
+  assert.equal(restored.roots()[0].id, root.id)
+  assert.match(restored.status(finished.id, false, 0, 1).entries[0].sha256, /^[a-f\d]{64}$/)
+  assert.equal(restored.plan(plan.id).digest, plan.digest)
+  assert.equal(restored.search(finished.id, { extension: 'txt' }).total, 1)
+  await setTimeout(1050)
+  assert.throws(() => restored.plan(plan.id), { code: 'SFB_PLAN_EXPIRED' })
+})
+
+test('扫描隔离权限错误，并继续读取其他文件', { skip: process.getuid?.() === 0 }, async (t) => {
+  const { rootPath, butler } = await fixture(t)
+  const restricted = join(rootPath, 'restricted.txt')
+  await writeFile(restricted, 'blocked')
+  await chmod(restricted, 0o000)
+  await writeFile(join(rootPath, 'ok.txt'), 'readable')
+  const root = butler.authorize(rootPath)
+  const result = await scan(butler, root)
+  assert.equal(result.status, 'partial')
+  assert.equal(result.files, 1)
+  assert.deepEqual(result.warnings, [{ path: 'restricted.txt', code: 'SFB_PERMISSION_DENIED' }])
+})
+
+test('计划校验不同层级的路径和大小写等效的目录名', async (t) => {
+  const { rootPath, butler } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) await writeFile(join(rootPath, name), name)
+  const result = await scan(butler, root)
+  butler.setRules([
+    { id: 'a', name: 'A', when: { nameGlob: 'a.txt' }, action: { directory: 'Reports' } },
+    { id: 'b', name: 'B', when: { nameGlob: 'b.txt' }, action: { directory: 'reports' } },
+    { id: 'c', name: 'C', when: { nameGlob: 'c.txt' }, action: { directory: 'Reports/a.txt' } },
+  ])
+  const plan = await butler.createPlan(result.id)
+  assert.equal(plan.operations[0].target, 'Reports/a.txt')
+  assert.equal(plan.operations[1].conflict, 'SFB_TARGET_EXISTS')
+  assert.equal(plan.operations[2].conflict, 'SFB_TARGET_EXISTS')
+})
