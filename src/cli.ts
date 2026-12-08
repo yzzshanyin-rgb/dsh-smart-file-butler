@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util'
 import { Butler } from './butler.js'
 import { settings } from './config.js'
 import { excludedNames } from './guard.js'
+import { checkBackup, listBackups, restoreBackup, stateDirectory } from './state.js'
 import { ButlerError, errorCode } from './types.js'
 import type { PlanOptions } from './types.js'
 
@@ -12,6 +13,7 @@ const help = `智能本地文件管家
   authorize <绝对目录> [--max-depth 6] [--exclude "缓存/**"] [--share-metadata] [--allow-write]
   roots
   revoke <目录ID>
+  reauthorize <从备份恢复的目录ID>
   scan <目录ID> [--max-depth 6] [--include-hidden] [--hash]
   status <扫描ID> [--offset 0] [--limit 25]
   cancel <扫描ID>
@@ -20,6 +22,10 @@ const help = `智能本地文件管家
   plan <扫描ID> [--mode category|rename|combined] [--template '{date}_{seq}'] [--target 分类目录] [--ext pdf]
   show-plan <计划ID> [--offset 0] [--limit 25]
   rules [规则JSON路径]
+  backup
+  backups
+  verify-backup <备份文件名>
+  restore-backup <备份文件名>  # 先关闭使用此状态目录的 DSH 和 CLI，再重启核对历史
   defaults
 
 使用 --state-dir 指定和 DSH 插件相同的私有 SQLite 状态目录。
@@ -74,13 +80,22 @@ async function main() {
   }
   const limit = int(values.limit)
   const offset = int(values.offset) ?? 0
-  const butler = new Butler(settings({ stateDir: values['state-dir'] }))
+  const config = settings({ stateDir: values['state-dir'] })
+  if (command === 'backups' || command === 'restore-backup' || command === 'verify-backup') {
+    const dir = stateDirectory(config.stateDir)
+    const result = command === 'backups' ? listBackups(dir) : command === 'verify-backup'
+      ? checkBackup(dir, required()) : restoreBackup(dir, required())
+    console.log(JSON.stringify(result, null, 2))
+    return
+  }
+  const butler = new Butler(config)
   try {
     let result: unknown
     switch (command) {
       case 'authorize': result = butler.authorize(required(), int(values['max-depth']), values.exclude, values['share-metadata'], values['allow-write']); break
       case 'roots': result = butler.roots(); break
       case 'revoke': result = { revoked: butler.revoke(required()) }; break
+      case 'reauthorize': result = butler.reauthorizeRestoredRoot(required()); break
       case 'scan': {
         const scan = butler.startScan(required(), {
           maxDepth: int(values['max-depth']), includeHidden: values['include-hidden'], computeHash: values.hash,
@@ -116,6 +131,7 @@ async function main() {
         break
       }
       case 'rules': result = operand ? butler.setRules(JSON.parse(readFileSync(operand, 'utf8'))) : butler.rules(); break
+      case 'backup': result = butler.backup(); break
       default: throw new ButlerError('SFB_INVALID_ARGUMENT', '未知命令。运行 --help 查看使用方式。')
     }
     console.log(JSON.stringify(result, null, 2))

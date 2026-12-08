@@ -2,11 +2,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Butler } from './butler.js'
+import { Butler, privacy } from './butler.js'
 import { canMove, excludedNames } from './guard.js'
 import type { PlanEdit } from './plans.js'
+import { checkBackup, listBackups, restoreBackup, stateFailure } from './state.js'
 import { ButlerError, errorCode } from './types.js'
-import type { Plan } from './types.js'
+import type { Plan, PrivacyLevel, Root } from './types.js'
 
 export const webPath = '/smart-file-butler'
 
@@ -45,6 +46,24 @@ const defaultHeaders = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'cross-origin-resource-policy': 'same-origin',
+}
+
+const errorAdvice: Record<string, [string, string]> = {
+  SFB_PERMISSION_DENIED: ['permission', '检查目录及 macOS 的文件访问权限。'],
+  SFB_READ_ONLY_ROOT: ['permission', '在目录与规则中检查写入授权。'],
+  SFB_ROOT_NOT_AUTHORIZED: ['permission', '检查目录是否仍存在，以及授权是否有效。'],
+  SFB_FILE_CHANGED: ['preview', '重新扫描目录，再生成预览。'],
+  SFB_PLAN_EXPIRED: ['preview', '返回整理预览重新生成，并逐项核对目标。'],
+  SFB_APPROVAL_EXPIRED: ['preview', '重新审查当前预览并确认。'],
+  SFB_TARGET_EXISTS: ['preview', '保留原文件或修改目标名称。'],
+  SFB_RECOVERY_REQUIRED: ['recovery', '在异常恢复中核实源和目标的状态。'],
+  SFB_STATE_CORRUPT: ['database', '重启文件管家后可进入只读诊断并选择备份。'],
+  SFB_STATE_VERSION: ['database', '确认当前插件支持该数据库版本，或在诊断界面检查备份。'],
+  SFB_STATE_MIGRATION: ['database', '检查可用磁盘空间，或从已校验的备份恢复。'],
+  SFB_AI_PRIVACY: ['privacy', '检查目录的 AI 数据权限。已发出的数据无法自动撤回。'],
+  SFB_AI_UNAVAILABLE: ['privacy', '检查 AI 服务地址、模型及密钥，或继续使用离线规则。'],
+  SFB_PLATFORM_UNSUPPORTED: ['permission', '在目录与规则中查看系统、沙箱和文件系统检测结果。'],
+  SFB_CROSS_VOLUME_UNSUPPORTED: ['permission', '选择同一授权卷内的源和目标。'],
 }
 
 function send(res: ServerResponse, status: number, type: string, data: string | Buffer) {
@@ -121,7 +140,7 @@ function edits(value: unknown): PlanEdit[] {
   if (!Array.isArray(value) || value.length > 1000) return invalid()
   const result = value.map((entry) => {
     const edit = object(entry)
-    return { id: uid(edit.id), selected: boolean(edit.selected), target: optional(edit.target) }
+    return { id: uid(edit.id), selected: boolean(edit.selected), target: optional(edit.target), privateName: boolean(edit.privateName) }
   })
   if (new Set(result.map((edit) => edit.id)).size !== result.length) return invalid()
   return result
@@ -161,22 +180,26 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
   const offset = integer(args.offset, 0, 100_000)
   const limit = integer(args.limit, 25, 100)
   const planPage = (plan: Plan) => preview(plan, offset, limit)
+  const privacyLevel = () => args.aiPrivacy === undefined ? undefined : integer(args.aiPrivacy, 0, 3) as PrivacyLevel
 
   switch (action) {
     case 'roots':
-      return { roots: butler.roots(), writable: canMove(), excludedNames, retention: butler.config.historyRetentionDays,
+      return { roots: (butler.roots() as Root[]).map((root) => ({ ...root, aiPrivacy: privacy(root) })),
+        writable: canMove(), excludedNames, retention: butler.config.historyRetentionDays,
         ai: butler.config.enableAI ? { host: new URL(butler.config.aiEndpoint).host, model: butler.config.aiModel } : null }
     case 'root-add': {
       return butler.authorize(string(args.path), integer(args.maxDepth, butler.config.maxDepth, 64),
-        strings(args.exclude), boolean(args.shareMetadata), boolean(args.allowWrite))
+        strings(args.exclude), boolean(args.shareMetadata), boolean(args.allowWrite), privacyLevel())
     }
     case 'root-update': {
       return butler.updateRoot(uid(args.rootId), {
         maxDepth: integer(args.maxDepth, butler.config.maxDepth, 64), exclude: strings(args.exclude),
-        shareMetadata: boolean(args.shareMetadata), allowWrite: boolean(args.allowWrite),
+        shareMetadata: boolean(args.shareMetadata), allowWrite: boolean(args.allowWrite), aiPrivacy: privacyLevel(),
       })
     }
     case 'root-revoke': return { revoked: butler.revoke(uid(args.rootId)) }
+    case 'root-capability': return butler.rootCapability(uid(args.rootId))
+    case 'root-reauthorize': return butler.reauthorizeRestoredRoot(uid(args.rootId))
     case 'overview': return butler.overview(uid(args.rootId))
     case 'scan': return butler.startScan(uid(args.rootId), {
       includeHidden: boolean(args.includeHidden), recursive: boolean(args.recursive, true),
@@ -185,7 +208,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'scan-status': return butler.status(uid(args.scanId), false, offset, limit)
     case 'classify': return butler.classifications(uid(args.scanId), offset, limit, false,
       args.mode === 'content' ? 'content' : 'rules')
-    case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId))
+    case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel)
     case 'duplicates': {
       return butler.duplicates(uid(args.scanId), integer(args.minSize, 0, Number.MAX_SAFE_INTEGER), limit)
     }
@@ -218,7 +241,13 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'report': return butler.batch(uid(args.batchId), 0, 100_000)
     case 'batch-cancel': return { requested: butler.operations.cancel(uid(args.batchId)) }
     case 'reconcile': return butler.operations.reconcile(uid(args.batchId))
+    case 'recovery': return butler.recovery(offset, limit)
+    case 'recovery-detail': return butler.operations.inspect(uid(args.batchId), offset, limit)
+    case 'recovery-retry': return planPage(butler.operations.retryPreview(uid(args.batchId)))
     case 'undo': return planPage(butler.undoPreview(uid(args.batchId)))
+    case 'database': return butler.database()
+    case 'database-backup': return butler.backup()
+    case 'database-verify': return checkBackup(butler.config.stateDir, string(args.name, 120))
     case 'cleanup': return { deleted: butler.operations.cleanup() }
     case 'rules': return butler.rules()
     case 'rules-save': return butler.setRules(args.rules)
@@ -226,8 +255,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
   }
 }
 
-export function registerWeb(ctx: Context, butler: Butler) {
-  if (!butler.config.uiEnabled) return
+export function registerWeb(ctx: Context, service: Butler | { path: string; error: ButlerError }) {
   ctx.inject(['webServer', 'connection'], (scope) => {
     const { webServer: server, connection } = scope as Context & { webServer: WebServer; connection: Connection }
     const sessions = new Map<string, Session>()
@@ -249,9 +277,12 @@ export function registerWeb(ctx: Context, butler: Butler) {
             await handler(req, res, browser)
           } catch (error) {
             if (res.headersSent || res.destroyed) return
-            const code = errorCode(error)
-            json(res, error instanceof ButlerError ? 400 : 500, {
-              error: { code, message: error instanceof ButlerError ? error.message : '处理文件管家请求失败。' },
+            const failure = stateFailure(error) ?? error
+            const code = errorCode(failure)
+            const [category, hint] = errorAdvice[code] ?? ['request', undefined]
+            json(res, failure instanceof ButlerError ? 400 : 500, {
+              error: { code, category, hint, retryable: failure instanceof ButlerError && failure.retryable,
+                message: failure instanceof ButlerError ? failure.message : '处理文件管家请求失败。' },
             })
           }
         },
@@ -287,8 +318,19 @@ export function registerWeb(ctx: Context, butler: Butler) {
         json(res, 403, { error: { code: 'SFB_FORBIDDEN', message: '浏览器会话无效，请刷新文件管家页面。' } })
         return
       }
-      const data = await dispatch(butler, await body(req), session)
+      const args = await body(req)
+      const data = service instanceof Butler ? await dispatch(service, args, session) : dispatchDiagnostics(service, args)
       json(res, 200, { data })
     })
   })
+}
+
+function dispatchDiagnostics(service: { path: string; error: ButlerError }, args: Record<string, unknown>) {
+  switch (args.action) {
+    case 'database': return { degraded: true, code: service.error.code, message: service.error.message,
+      backups: listBackups(service.path) }
+    case 'database-verify': return checkBackup(service.path, string(args.name, 120))
+    case 'database-restore': return restoreBackup(service.path, string(args.name, 120))
+    default: throw service.error
+  }
 }

@@ -1,65 +1,90 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, constants, openSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { Guard } from './guard.js'
+import { createBackup, listBackups, privatePath, schemaVersion, stateDatabase, stateFailure } from './state.js'
 import { ButlerError } from './types.js'
-import type { Approval, Batch, FileRecord, JournalEntry, Plan, Root, Rule, Scan } from './types.js'
-
-const VERSION = 2
-
-function privatePath(path: string, directory: boolean) {
-  const stat = lstatSync(path)
-  if ((directory ? !stat.isDirectory() : !stat.isFile()) ||
-      (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o077) !== 0) {
-    throw new ButlerError('SFB_STATE_UNSAFE', '状态目录及 SQLite 文件必须归当前用户所有且仅当前用户可访问。')
-  }
-}
-
-function initDirectory(path: string) {
-  mkdirSync(path, { recursive: true, mode: 0o700 })
-  privatePath(path, true)
-  return realpathSync(path)
-}
+import type { Approval, Batch, FileRecord, JournalEntry, Operation, Plan, Root, Rule, Scan } from './types.js'
 
 export class Store {
-  readonly path: string
   readonly #db: DatabaseSync
+  readonly #lock: number
+  readonly #databaseDir: string
+  readonly restored: boolean
 
-  constructor(directory: string) {
-    this.path = initDirectory(directory)
-    const file = join(this.path, 'butler.sqlite3')
+  constructor(readonly path: string, readonly guard: Guard) {
+    const lock = guard.lock(join(path, 'state.lock'), true)
+    if (lock === undefined) throw new ButlerError('SFB_BUSY', '正在恢复数据库，请稍后重试。', true)
+    this.#lock = lock
+    let db: DatabaseSync | undefined
     try {
-      // Create with restrictive permissions independent of the caller's umask.
+      const { file, restored } = stateDatabase(path)
+      this.#databaseDir = dirname(file)
+      this.restored = restored
+      if (!restored) this.#createDatabaseFile(file)
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        try { privatePath(file + suffix, false) } catch (error) {
+          if (suffix === '' || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+      this.#db = db = new DatabaseSync(file)
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;')
+      const version = this.#version()
+      if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') {
+        throw new ButlerError('SFB_STATE_CORRUPT', 'SQLite 完整性检查失败。')
+      }
+      if (version !== schemaVersion) {
+        try {
+          if (version) this.#backup('migration')
+          this.transaction(() => {
+            const current = this.#version()
+            if (current === 0) this.#createIndexSchema()
+            if (current < 2) this.#createJournalSchema()
+            if (current < 3) this.#createPrivacySchema()
+          })
+        } catch (error) {
+          throw stateFailure(error) ?? new ButlerError('SFB_STATE_MIGRATION', '数据库升级未完成。请检查可用空间或选择备份恢复。')
+        }
+      }
+      db.exec('PRAGMA journal_mode=WAL;')
+    } catch (error) {
+      try { db?.close() } finally { closeSync(lock) }
+      throw stateFailure(error) ?? error
+    }
+  }
+
+  #createDatabaseFile(file: string) {
+    try {
       closeSync(openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     }
-    privatePath(file, false)
-    for (const suffix of ['-wal', '-shm', '-journal']) {
-      try {
-        privatePath(file + suffix, false)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
+  }
+
+  #version() {
+    const version = Number(this.#db.prepare('PRAGMA user_version').get()?.user_version)
+    if (!Number.isInteger(version) || version < 0 || version > schemaVersion) {
+      throw new ButlerError('SFB_STATE_VERSION', 'SQLite 数据版本不受支持。')
     }
-    this.#db = new DatabaseSync(file)
+    return version
+  }
+
+  #backup(kind: 'daily' | 'migration', automatic = false) {
+    const lock = this.guard.lock(join(this.path, 'backup.lock'))
+    if (lock === undefined) {
+      if (automatic) return
+      throw new ButlerError('SFB_BUSY', '正在生成数据库备份，请稍后重试。', true)
+    }
     try {
-      this.#db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;')
-      this.#db.exec('BEGIN IMMEDIATE')
-      const version = this.#db.prepare('PRAGMA user_version').get()?.user_version
-      if (version !== 0 && version !== 1 && version !== VERSION) {
-        throw new ButlerError('SFB_STATE_VERSION', 'SQLite 数据版本不受支持。')
-      }
-      if (this.#db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') {
-        throw new ButlerError('SFB_STATE_CORRUPT', 'SQLite 完整性检查失败。')
-      }
-      if (version === 0) this.#createIndexSchema()
-      if (version !== VERSION) this.#createJournalSchema()
-      this.#db.exec('COMMIT')
-      this.#db.exec('PRAGMA journal_mode=WAL;')
-    } catch (error) {
-      this.#db.close()
-      throw error
+      if (automatic && listBackups(this.#databaseDir, false).some((item) => item.kind === kind && Date.now() - item.createdAt < 86_400_000)) return
+      return createBackup(this.#db, this.#databaseDir, kind)
+    } finally {
+      closeSync(lock)
     }
+  }
+
+  backup(automatic = false) {
+    return this.#backup('daily', automatic)
   }
 
   #createIndexSchema() {
@@ -116,8 +141,23 @@ export class Store {
       );
       CREATE INDEX journal_by_batch ON operation_journal(batch_id, ordinal);
       CREATE INDEX journal_by_state ON operation_journal(state);
-      PRAGMA user_version=${VERSION};
+      PRAGMA user_version=2;
     `)
+  }
+
+  #createPrivacySchema() {
+    this.#db.exec(`
+      CREATE TABLE private_names (path TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(path, identity));
+      CREATE INDEX private_name_identities ON private_names(identity);
+      PRAGMA user_version=${schemaVersion};
+    `)
+    for (const row of this.#db.prepare(`
+      SELECT j.data AS entry, b.data AS batch FROM operation_journal j JOIN batches b ON j.batch_id=b.id
+      WHERE json_extract(j.data, '$.operation.contentDerived')=1 AND json_extract(j.data, '$.startedAt') IS NOT NULL
+    `).iterate()) {
+      const operation = decode<JournalEntry>(row.entry)!.operation
+      this.recordPrivateName(decode<Batch>(row.batch)!.rootPath, operation)
+    }
   }
 
   transaction<T>(work: () => T) {
@@ -228,20 +268,59 @@ export class Store {
       .run(entry.state, JSON.stringify(entry), entry.operation.id)
   }
 
-  unresolvedPaths(rootId: string) {
+  unresolvedPaths() {
     const rows = this.#db.prepare(`
-      SELECT j.data FROM operation_journal j JOIN batches b ON j.batch_id=b.id
-        WHERE j.state='needs_recovery' AND b.root_id=?
-    `).all(rootId)
+      SELECT j.data AS entry, json_extract(b.data, '$.rootPath') AS root_path
+        FROM operation_journal j JOIN batches b ON j.batch_id=b.id WHERE j.state='needs_recovery'
+    `).all()
     return new Set(rows.flatMap((row) => {
-      const operation = decode<JournalEntry>(row.data)!.operation
-      return [operation.source, operation.target ?? ''].map((path) => path.normalize('NFC').toLowerCase())
+      const operation = decode<JournalEntry>(row.entry)!.operation
+      return [operation.source, operation.target].filter((path): path is string => !!path)
+        .map((path) => pathKey(resolve(row.root_path as string, path)))
     }))
+  }
+
+  recoveryBatches(offset: number, limit: number) {
+    return this.#db.prepare(`
+      SELECT b.data FROM batches b WHERE b.finished_at IS NOT NULL AND (
+        json_extract(b.data, '$.interrupted')=1 OR EXISTS (
+          SELECT 1 FROM operation_journal j WHERE j.batch_id=b.id AND
+            (j.state='needs_recovery' OR json_extract(j.data, '$.code')='SFB_INTERRUPTED')
+        )
+      ) ORDER BY b.started_at DESC, b.id LIMIT ? OFFSET ?
+    `).all(limit, offset).map((row) => decode<Batch>(row.data)!)
+  }
+
+  recordPrivateName(rootPath: string, operation: Operation) {
+    if (!operation.target) return
+    const identity = operation.fingerprint.split(':', 2).join(':')
+    if (!operation.contentDerived && !this.#db.prepare('SELECT 1 FROM private_names WHERE identity=?').get(identity) &&
+        !this.privateNames(rootPath)(operation.source)) return
+    const save = this.#db.prepare(`INSERT INTO private_names VALUES (?, ?)
+      ON CONFLICT(path, identity) DO NOTHING`)
+    save.run(pathKey(resolve(rootPath, operation.target)), identity)
+    save.run(pathKey(resolve(rootPath, operation.source)), identity)
+    if (operation.privateDirectory) save.run(pathKey(resolve(rootPath, operation.privateDirectory)), '')
+  }
+
+  privateNames(rootPath: string) {
+    const key = pathKey(rootPath)
+    const rows = this.#db.prepare('SELECT path, identity FROM private_names').all()
+    const identities = new Set(rows.map((row) => row.identity).filter(Boolean))
+    const paths = new Set(rows.map((row) => row.path as string).filter((path) => overlaps(key, path)))
+    return (path: string, identity?: string) => {
+      if (identity && identities.has(identity)) return true
+      for (let absolute = pathKey(resolve(rootPath, path)); absolute !== '/'; absolute = dirname(absolute)) {
+        if (paths.has(absolute)) return true
+      }
+      return false
+    }
   }
 
   history(offset: number, limit: number, rootId?: string, model = false) {
     const where = model
-      ? `WHERE root_id IN (SELECT id FROM roots WHERE json_extract(data, '$.shareMetadata')=1)`
+      ? `WHERE root_id IN (SELECT id FROM roots WHERE json_extract(data, '$.shareMetadata')=1
+          AND coalesce(json_extract(data, '$.aiPrivacy'), 2)>=2)`
 
       : rootId ? 'WHERE root_id=?' : ''
     const select = 'SELECT data FROM batches'
@@ -267,6 +346,12 @@ export class Store {
 
   addRoot(root: Root) {
     this.#db.prepare('INSERT INTO roots VALUES (?, ?, ?)').run(root.id, root.path, JSON.stringify(root))
+  }
+
+  reauthorizeRoot(root: Root) {
+    const update = this.#db.prepare(`UPDATE roots SET data=? WHERE id=? AND json_extract(data, '$.needsReauthorization')=1`)
+      .run(JSON.stringify(root), root.id)
+    if (!update.changes) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录授权已变化。')
   }
 
   revoke(id: string) {
@@ -319,6 +404,12 @@ export class Store {
     return this.#db.prepare(query).all(scanId).map((row) => decode<FileRecord>(row.data)!)
   }
 
+  file(scanId: string, id: string) {
+    return decode<FileRecord>(this.#db.prepare(`
+      SELECT data FROM entries WHERE scan_id=? AND kind='file' AND json_extract(data, '$.id')=? LIMIT 1
+    `).get(scanId, id)?.data)
+  }
+
   page(scanId: string, offset: number, limit: number) {
     return this.#db.prepare('SELECT data FROM entries WHERE scan_id=? ORDER BY relative_path COLLATE BINARY LIMIT ? OFFSET ?')
       .all(scanId, limit, offset).map((row) => decode<FileRecord>(row.data)!)
@@ -337,7 +428,7 @@ export class Store {
   }
 
   planSummary(id: string) {
-    return this.#db.prepare('SELECT expires_at, digest, root_id FROM plans WHERE id=?').get(id)
+    return this.#db.prepare('SELECT digest, root_id FROM plans WHERE id=?').get(id)
   }
 
   plans(rootId: string, limit = 20) {
@@ -351,14 +442,21 @@ export class Store {
   }
 
   addPlan(plan: Plan) {
-    this.#db.prepare('DELETE FROM plans WHERE expires_at<=?').run(plan.createdAt)
+    this.#db.prepare(`DELETE FROM plans WHERE expires_at<=?
+      AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)`).run(plan.createdAt)
     this.#db.prepare('INSERT INTO plans VALUES (?, ?, ?, ?, ?)')
       .run(plan.id, plan.rootId, plan.expiresAt, plan.digest, JSON.stringify(plan))
   }
 
   close() {
-    this.#db.close()
+    try { this.#db.close() } finally { closeSync(this.#lock) }
   }
+}
+
+export const pathKey = (path: string) => path.normalize('NFC').toLowerCase()
+
+export function overlaps(a: string, b: string) {
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
 }
 
 function decode<T>(value: unknown) {

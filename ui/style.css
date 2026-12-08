@@ -79,6 +79,8 @@ code { overflow-wrap: anywhere; }
 summary { cursor: pointer; }
 ul { padding-left: 1.25rem; }
 #notice:not(:empty) { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); z-index: 2; padding: .65rem .9rem; border: 1px solid var(--line); border-radius: .6rem; max-width: min(92vw, 45rem); background: var(--panel); box-shadow: 0 6px 30px #0003; }
+#problem:not([hidden]) { position: fixed; bottom: 1rem; right: 1rem; z-index: 3; max-width: min(92vw, 28rem); padding: .85rem 1rem; border: 1px solid var(--error); border-radius: .6rem; background: var(--panel); box-shadow: 0 6px 30px #0003; }
+#problem strong { color: var(--error); }
 @media (max-width: 700px) {
   .layout { display: block; }
   aside { min-height: 0; border-right: 0; border-bottom: 1px solid var(--line); padding: .85rem 1rem; }

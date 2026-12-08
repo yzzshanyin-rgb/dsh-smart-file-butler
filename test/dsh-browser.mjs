@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
-export async function verifyBrowser(port, serverLog, input) {
+export async function verifyBrowser(port, serverLog, input, diagnostics = false) {
   const origin = `http://127.0.0.1:${port}`
   const entry = [...serverLog.matchAll(/https?:\/\/[^\s<>\u001b]+/gu)]
     .map(([value]) => { try { return new URL(value) } catch { return undefined } })
@@ -29,6 +29,10 @@ export async function verifyBrowser(port, serverLog, input) {
   })
   try {
     const page = await browser.newPage()
+    const confirmAction = (label, accepted = true) => Promise.all([
+      page.waitForEvent('dialog', { timeout: 5000 }).then((dialog) => accepted ? dialog.accept() : dialog.dismiss()),
+      page.getByRole('button', { name: label }).first().click(),
+    ])
     await page.goto(entry.toString(), { waitUntil: 'domcontentloaded' })
     const link = page.getByRole('link', { name: '智能文件管家' })
     await link.waitFor()
@@ -36,6 +40,17 @@ export async function verifyBrowser(port, serverLog, input) {
     assert.equal(await link.getAttribute('href'), '/smart-file-butler')
     const response = await page.goto(`${origin}/smart-file-butler`, { waitUntil: 'domcontentloaded' })
     assert.equal(response.status(), 200)
+    if (diagnostics) {
+      await page.getByText('数据库只读诊断').waitFor()
+      await page.getByRole('heading', { name: '数据库备份' }).waitFor()
+      assert.equal(await page.getByRole('button', { name: '目录与规则' }).isVisible(), false)
+      await page.getByRole('button', { name: '校验备份' }).first().click()
+      await page.getByText('备份完整性校验通过。').waitFor()
+      await confirmAction('恢复此备份')
+      await page.getByText('已恢复数据库，请重启 DSH。').waitFor()
+      assert.equal(await readFile(join(input, 'a.txt'), 'utf8'), 'test only')
+      return true
+    }
     await page.getByRole('heading', { name: '概览' }).waitFor()
     const badNonce = await page.evaluate(async () => {
       const res = await fetch('/smart-file-butler/api', {
@@ -53,25 +68,34 @@ export async function verifyBrowser(port, serverLog, input) {
     })
     assert.equal(crossSite.status(), 403)
 
+    const navigation = page.getByRole('navigation', { name: '文件管家' })
+    await navigation.getByRole('button', { name: '目录与规则' }).click()
+    await page.getByRole('heading', { name: '目录能力' }).waitFor()
+    await page.getByText('此目录通过安全执行检测。').waitFor()
+    await navigation.getByRole('button', { name: '异常恢复', exact: true }).click()
+    await page.getByRole('heading', { name: '中断与待核实批次' }).waitFor()
+    await page.getByRole('button', { name: '创建数据库备份' }).click()
+    await page.getByRole('button', { name: '校验备份' }).first().click()
+    await page.getByText('备份完整性校验通过。').waitFor()
+    await navigation.getByRole('button', { name: '概览' }).click()
+
     await page.getByRole('button', { name: '查看预览' }).first().click()
     await page.getByRole('heading', { name: '操作预览' }).waitFor()
     await page.getByRole('textbox', { name: 'a.txt 的目标位置' }).fill('整理/a.txt')
+    const oldPreview = await page.getByRole('heading', { name: '操作预览' }).elementHandle()
     await page.getByRole('button', { name: '保存本页调整' }).click()
-    await page.getByRole('button', { name: '确认执行' }).waitFor()
-    page.once('dialog', (dialog) => dialog.dismiss())
-    await page.getByRole('button', { name: '确认执行' }).click()
+    await oldPreview.waitForElementState('hidden')
+    await confirmAction('确认执行', false)
     assert.equal(await readFile(join(input, 'a.txt'), 'utf8'), 'test only')
 
-    page.once('dialog', (dialog) => dialog.accept())
-    await page.getByRole('button', { name: '确认执行' }).click()
+    await confirmAction('确认执行')
     await page.getByRole('heading', { name: '整理结果' }).waitFor()
     await page.getByRole('button', { name: '生成撤销预览' }).waitFor()
     assert.equal(await readFile(join(input, '整理/a.txt'), 'utf8'), 'test only')
     assert.equal(await readFile(join(input, '文档/b.txt'), 'utf8'), 'test only')
     await page.getByRole('button', { name: '生成撤销预览' }).click()
     await page.getByRole('heading', { name: '撤销预览' }).waitFor()
-    page.once('dialog', (dialog) => dialog.accept())
-    await page.getByRole('button', { name: '确认撤销' }).click()
+    await confirmAction('确认撤销')
     await page.getByRole('heading', { name: '撤销结果' }).waitFor()
     await page.getByText('已完成', { exact: true }).waitFor()
     assert.equal(await readFile(join(input, 'a.txt'), 'utf8'), 'test only')

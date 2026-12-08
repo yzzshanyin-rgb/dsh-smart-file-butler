@@ -4,8 +4,8 @@ import { Store } from '../dist/store.js'
 import { Guard } from '../dist/guard.js'
 
 const [stateDir, planId, point] = process.argv.slice(2)
-const store = new Store(stateDir)
-const guard = new Guard(store.path)
+const guard = new Guard(stateDir)
+const store = new Store(stateDir, guard)
 const lock = guard.lock(join(store.path, 'operation.lock'))
 const plan = store.plan(planId)
 const root = store.root(plan.rootId)
@@ -19,7 +19,7 @@ store.transaction(() => store.beginBatch(batch, [{ operation, state: 'prepared',
 if (point === 'after-move') {
   store.transaction(() => {
     guard.move(root, operation, lock)
-    process.exit(86)
+    process.kill(process.pid, 'SIGKILL')
   })
 }
-process.exit(86)
+process.kill(process.pid, 'SIGKILL')

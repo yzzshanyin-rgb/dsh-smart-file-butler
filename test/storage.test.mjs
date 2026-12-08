@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { Butler } from '../dist/butler.js'
 import { settings } from '../dist/config.js'
 import { Guard } from '../dist/guard.js'
+import { checkBackup, listBackups, restoreBackup } from '../dist/state.js'
 import { resolvedPath } from './fixture.mjs'
 
 test('旧版 SQLite 授权和预览迁移为默认只读，并保留内容', async (t) => {
@@ -48,6 +49,8 @@ test('旧版 SQLite 授权和预览迁移为默认只读，并保留内容', asy
   db.close()
   const butler = new Butler(settings({ stateDir }))
   try {
+    const migration = listBackups(stateDir).find((item) => item.kind === 'migration')
+    assert.equal(checkBackup(stateDir, migration.name).version, 1)
     assert.deepEqual(butler.roots(), [root])
     assert.deepEqual(butler.plan(plan.id), plan)
     assert.throws(() => butler.operations.approve(plan.id, plan.digest, 'owner'), { code: 'SFB_READ_ONLY_ROOT' })
@@ -64,6 +67,64 @@ test('SQLite 损坏时拒绝启动，保持插入的用户文件不变', async (
   await writeFile(input, 'intact')
   const database = join(workspace, 'butler.sqlite3')
   await writeFile(database, 'corrupted SQLite bytes', { mode: 0o600 })
-  assert.throws(() => new Butler(settings({ stateDir: workspace })), /database/i)
+  assert.throws(() => new Butler(settings({ stateDir: workspace })), { code: 'SFB_STATE_CORRUPT' })
   assert.equal(await readFile(input, 'utf8'), 'intact')
+})
+
+test('WAL 一致性备份恢复规则、索引与历史，保留原数据库且撤销旧权限和审批', async (t) => {
+  const work = await mkdtemp(join(resolvedPath, '.sfb-test-restore-'))
+  const input = join(work, 'files')
+  const stateDir = join(work, 'state')
+  await mkdir(input)
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const config = settings({ stateDir })
+  const butler = new Butler(config)
+  const dbPath = join(stateDir, 'butler.sqlite3')
+  const root = butler.authorize(input, 6, [], true, true, 3)
+  await writeFile(join(input, 'file.txt'), 'intact')
+  const rule = { id: 'documents', name: 'TXT', priority: 3, when: { extensions: ['txt'] }, action: { directory: '文本' } }
+  butler.setRules([rule])
+  const scan = await butler.waitForScan(butler.startScan(root.id).id)
+  const plan = await butler.createPlan(scan.id)
+  const writer = new DatabaseSync(dbPath)
+  writer.exec("PRAGMA wal_autocheckpoint=0")
+  const batchId = randomUUID()
+  const batch = { id: batchId, planId: plan.id, rootId: root.id, rootPath: root.path, startedAt: Date.now(),
+    finishedAt: Date.now(), status: 'completed', operationCount: 0, successCount: 0, failedCount: 0, skippedCount: 0, recoveryCount: 0 }
+  writer.prepare('INSERT INTO batches (id, plan_id, root_id, started_at, finished_at, data) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(batch.id, plan.id, root.id, batch.startedAt, batch.finishedAt, JSON.stringify(batch))
+  writer.prepare('INSERT INTO approvals VALUES (?, ?, ?, NULL, ?)').run('test-hash', plan.id, plan.expiresAt, '{}')
+  const previous = new Set(listBackups(stateDir).map((item) => item.name))
+  const backup = butler.backup().backups.find((item) => !previous.has(item.name))
+  assert.equal(checkBackup(stateDir, backup.name).valid, true)
+  assert.throws(() => restoreBackup(stateDir, backup.name), { code: 'SFB_BUSY' })
+  writer.close()
+  await butler.close()
+  await writeFile(dbPath, 'damaged database bytes')
+  assert.throws(() => new Butler(config), { code: 'SFB_STATE_CORRUPT' })
+  assert.throws(() => restoreBackup(stateDir, '../butler.sqlite3'), { code: 'SFB_BACKUP_INVALID' })
+  assert.deepEqual(restoreBackup(stateDir, backup.name), { restored: true })
+  assert.equal(await readFile(dbPath, 'utf8'), 'damaged database bytes')
+  assert.equal(await readFile(join(input, 'file.txt'), 'utf8'), 'intact')
+  const restored = new Butler(config)
+  try {
+    assert.equal(restored.database().restored, true)
+    assert.equal(restored.roots()[0].allowWrite, false)
+    assert.deepEqual(restored.roots(true), [])
+    assert.equal(restored.history()[0].id, batch.id)
+    assert.equal(restored.rules()[0].id, rule.id)
+    assert.throws(() => restored.status(scan.id), { code: 'SFB_ROOT_NOT_AUTHORIZED' })
+    restored.reauthorizeRestoredRoot(root.id)
+    assert.equal(restored.status(scan.id).files, 1)
+    assert.throws(() => restored.plan(plan.id), { code: 'SFB_PLAN_NOT_FOUND' })
+    const active = (await readFile(join(stateDir, 'active-database'), 'utf8')).trim()
+    const copy = new DatabaseSync(join(stateDir, active, 'butler.sqlite3'), { readOnly: true })
+    assert.equal(copy.prepare('SELECT count(*) AS count FROM approvals').get().count, 0)
+    copy.close()
+    for (let index = 0; index < 7; index++) restored.backup()
+    assert.ok(restored.database().backups.some((item) => item.name === backup.name))
+    assert.equal(restored.database().backups.length, previous.size + 1 + 5)
+  } finally {
+    await restored.close()
+  }
 })

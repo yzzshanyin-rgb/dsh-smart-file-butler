@@ -7,8 +7,9 @@ import { fingerprint, Guard, identity } from './guard.js'
 import { Operations } from './operations.js'
 import { planFor } from './plans.js'
 import { Store } from './store.js'
+import { listBackups, stateDirectory } from './state.js'
 import { ButlerError, errorCode } from './types.js'
-import type { FileRecord, Log, PlanOptions, Root, Scan, Settings } from './types.js'
+import type { FileRecord, Log, PlanOptions, PrivacyLevel, Root, Scan, Settings } from './types.js'
 
 interface ScanOptions {
   recursive?: boolean
@@ -22,59 +23,112 @@ interface Job {
   finished: Promise<void>
 }
 
+export const privacy = (root: Root): PrivacyLevel => root.aiPrivacy ?? (root.shareMetadata ? 2 : 0)
+const modelAccess = (root: Root) => root.shareMetadata && privacy(root) >= 2
+
 export class Butler {
   readonly operations: Operations
   readonly #store: Store
   readonly #guard: Guard
   readonly #jobs = new Map<string, Job>()
   readonly #active = new Set<Promise<unknown>>()
+  readonly #aiRequests = new Map<AbortController, string>()
+  readonly #backupTimer: ReturnType<typeof setInterval>
   #closed = false
 
   constructor(readonly config: Settings, readonly log: Log = () => {}) {
-    this.#store = new Store(config.stateDir)
+    const path = stateDirectory(config.stateDir)
+    this.#guard = new Guard(path)
+    this.#store = new Store(path, this.#guard)
     try {
-      this.#guard = new Guard(this.#store.path)
       this.operations = new Operations(this.#store, this.#guard, config.planTtlSeconds, config.historyRetentionDays, log)
     } catch (error) {
       this.#store.close()
       throw error
     }
+    const backup = () => {
+      try { this.#store.backup(true) } catch (error) { this.log('warn', 'backup-failed', { code: errorCode(error) }) }
+    }
+    backup()
+    this.#backupTimer = setInterval(backup, 3_600_000)
+    this.#backupTimer.unref()
+  }
+
+  database() {
+    return { restored: this.#store.restored, backups: listBackups(this.#store.path) }
+  }
+
+  backup() {
+    this.#store.backup()
+    return this.database()
+  }
+
+  recovery(offset: number, limit: number) {
+    return this.#store.recoveryBatches(offset, limit)
+  }
+
+  rootCapability(rootId: string) {
+    const root = this.#root(rootId, false, true)
+    return root.needsReauthorization
+      ? { platform: process.platform, arch: process.arch, readable: false, canPreview: false, canExecute: false, code: 'SFB_ROOT_NOT_AUTHORIZED' }
+      : this.#guard.capability(root)
+  }
+
+  reauthorizeRestoredRoot(rootId: string) {
+    const root = this.#root(rootId, false, true)
+    if (!root.needsReauthorization) return root
+    if (this.#guard.authorize(root.path).identity !== root.identity) {
+      throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '原目录已被替换，请撤销旧授权并重新添加目录。')
+    }
+    const restored = { ...root, needsReauthorization: false, revision: randomUUID() }
+    this.#store.reauthorizeRoot(restored)
+    return restored
   }
 
   roots(model = false) {
-    return this.#store.roots().filter((root) => !model || root.shareMetadata).map((root) => model
+    return this.#store.roots().filter((root) => !model || modelAccess(root)).map((root) => model
       ? { id: root.id, maxDepth: root.maxDepth }
       : root)
   }
 
-  authorize(path: string, maxDepth = this.config.maxDepth, exclude: string[] = [], shareMetadata = false, allowWrite = false) {
-    this.#validateRootSettings(maxDepth, exclude)
+  authorize(path: string, maxDepth = this.config.maxDepth, exclude: string[] = [], shareMetadata = false, allowWrite = false, aiPrivacy?: PrivacyLevel) {
+    this.#validateRootSettings(maxDepth, exclude, aiPrivacy)
     const bound = this.#guard.authorize(path)
     if (this.#store.roots().some((root) => root.path === bound.path)) {
       throw new ButlerError('SFB_ROOT_EXISTS', '目录已授权。可在目录设置中调整。')
     }
-    const root: Root = { ...bound, id: randomUUID(), maxDepth, exclude, shareMetadata, allowWrite, revision: randomUUID() }
+    const root: Root = { ...bound, id: randomUUID(), maxDepth, exclude, shareMetadata, allowWrite, aiPrivacy, revision: randomUUID() }
     this.#store.addRoot(root)
     return root
   }
 
-  updateRoot(id: string, options: Pick<Root, 'maxDepth' | 'exclude' | 'shareMetadata' | 'allowWrite'>) {
+  updateRoot(id: string, options: Pick<Root, 'maxDepth' | 'exclude' | 'shareMetadata' | 'allowWrite' | 'aiPrivacy'>) {
     const root = this.#root(id)
-    this.#validateRootSettings(options.maxDepth, options.exclude)
+    this.#validateRootSettings(options.maxDepth, options.exclude, options.aiPrivacy)
     const result = { ...root, ...options, revision: randomUUID() }
     this.#store.updateRoot(result)
+    this.#abortAI(id)
     return result
   }
 
-  #validateRootSettings(maxDepth: number, exclude: string[]) {
+  #validateRootSettings(maxDepth: number, exclude: string[], aiPrivacy?: PrivacyLevel) {
     if (!Number.isSafeInteger(maxDepth) || maxDepth < 0 || maxDepth > this.config.maxDepth ||
+      (aiPrivacy !== undefined && ![0, 1, 2, 3].includes(aiPrivacy)) ||
       exclude.length > 100 || exclude.some((pattern) => !pattern || pattern.length > 255 || pattern.includes('\0'))) {
       throw new ButlerError('SFB_INVALID_CONFIG', '请检查目录深度和排除规则。')
     }
   }
 
   revoke(rootId: string) {
-    return this.#store.revoke(rootId)
+    const revoked = this.#store.revoke(rootId)
+    this.#abortAI(rootId)
+    return revoked
+  }
+
+  #abortAI(rootId?: string) {
+    for (const [controller, id] of this.#aiRequests) {
+      if (!rootId || rootId === id) controller.abort(new ButlerError('SFB_AI_PRIVACY', '模型数据授权已变化，已停止请求。'))
+    }
   }
 
   setRules(input: unknown) {
@@ -88,7 +142,7 @@ export class Butler {
   }
 
   overview(rootId: string) {
-    this.#root(rootId)
+    this.#root(rootId, false, true)
     const scans = this.#store.scans(rootId)
     return {
       scans,
@@ -117,9 +171,9 @@ export class Butler {
     return this.operations.undoPreview(batchId)
   }
 
-  #root(id: string, model = false) {
+  #root(id: string, model = false, permitRestored = false) {
     const root = this.#store.root(id)
-    if (!root || (model && !root.shareMetadata)) {
+    if (!root || (!permitRestored && root.needsReauthorization) || (model && !modelAccess(root))) {
       throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权或未开启模型元数据访问。')
     }
     return root
@@ -148,8 +202,24 @@ export class Butler {
   }
 
   status(id: string, model = false, offset = 0, limit = 0) {
-    const { scan } = this.#scan(id, model)
+    const { scan, root } = this.#scan(id, model)
+    if (model) {
+      const hidden = this.#store.privateNames(root.path)
+      return { ...scan, warnings: scan.warnings.filter((warning) => !hidden(warning.path)),
+        entries: limit > 0 ? this.#store.page(id, offset, limit).filter((file) => !hidden(file.relativePath, file.identity)) : [] }
+    }
     return { ...scan, entries: limit > 0 ? this.#store.page(id, offset, limit) : [] }
+  }
+
+  privatePaths(rootId: string) {
+    return this.#store.privateNames(this.#root(rootId, true).path)
+  }
+
+  #visibleFiles(id: string, root: Root, model: boolean, filesOnly = true) {
+    const files = this.#store.entries(id, filesOnly)
+    if (!model) return files
+    const hidden = this.#store.privateNames(root.path)
+    return files.filter((file) => !hidden(file.relativePath, file.identity))
   }
 
   startScan(rootId: string, options: ScanOptions = {}, model = false) {
@@ -298,7 +368,7 @@ export class Butler {
   async #duplicates(id: string, minSize: number, maxGroups: number, model: boolean, signal?: AbortSignal) {
     const { root } = this.#readyScan(id, model)
     const sizes = new Map<number, FileRecord[]>()
-    for (const file of this.#store.entries(id, true)) {
+    for (const file of this.#visibleFiles(id, root, model)) {
       if (file.size < minSize) continue
       const group = sizes.get(file.size) ?? []
       group.push(file)
@@ -358,12 +428,17 @@ export class Butler {
       })
     }
     check()
+    if (model) {
+      const hidden = this.#store.privateNames(root.path)
+      return { groupCount: groups.length, groups: groups.slice(0, maxGroups).filter((group) => !group.paths.some((path) =>
+        hidden(path))), failed, warnings: warnings.filter((warning) => !hidden(warning.path)) }
+    }
     return { groupCount: groups.length, groups: groups.slice(0, maxGroups), failed, warnings }
   }
 
   classifications(id: string, offset = 0, limit = 25, model = false, mode: 'rules' | 'content' = 'rules') {
     const { root, scan } = this.#readyScan(id, model)
-    const files = this.#store.entries(id, true)
+    const files = this.#visibleFiles(id, root, model)
     const counts: Record<string, number> = {}
     for (const file of files) {
       const category = file.classification?.category ?? '其他'
@@ -385,34 +460,56 @@ export class Butler {
     return { total: files.length, failed: scan.failed, counts, files: page }
   }
 
-  aiSuggestion(scanId: string, fileId: string, signal?: AbortSignal) {
-    return this.#track(this.#aiSuggestion(scanId, fileId, signal))
+  aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel = 0) {
+    return this.#track(this.#aiSuggestion(scanId, fileId, level))
   }
 
-  async #aiSuggestion(scanId: string, fileId: string, signal?: AbortSignal) {
+  async #aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel) {
     if (!this.config.enableAI) throw new ButlerError('SFB_AI_DISABLED', 'AI 仅在配置启用并逐次同意后可用。')
     const { root } = this.#readyScan(scanId, false)
-    const file = this.#store.entries(scanId, true).find((record) => record.id === fileId)
+    if (![1, 2, 3].includes(level) || level > privacy(root)) {
+      throw new ButlerError('SFB_AI_PRIVACY', '请先为此目录授权该数据级别，并在发送前确认。')
+    }
+    const file = this.#store.file(scanId, fileId)
     if (!file) throw new ButlerError('SFB_SOURCE_NOT_FOUND', '未找到对应的扫描文件。')
     const classification = file.classification
     const custom = this.#store.rules().find((rule) => matches(file, rule))
     const fallback = { category: custom?.action.category ?? classification?.category ?? '其他',
       name: file.name, source: 'rules' as const }
     const key = process.env.SFB_AI_API_KEY
-    if (custom || !key) return fallback
-    const metadata = this.#guard.metadata(root, file, true)
-    const result = await suggestWithAI(suggestionEndpoint(this.config.aiEndpoint), this.config.aiModel, key, file, metadata, signal)
-    this.#unchanged(root)
-    this.#guard.verify(root, file)
-    return result ?? fallback
+    if (custom) return fallback
+    if (!key) throw new ButlerError('SFB_AI_UNAVAILABLE', 'AI 服务密钥尚未配置。', true)
+    const controller = new AbortController()
+    this.#aiRequests.set(controller, root.id)
+    try {
+      const request = this.#store.transaction(() => {
+        this.#unchanged(root)
+        if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
+        this.#guard.verify(root, file)
+        const hidden = this.#store.privateNames(root.path)
+        const data: { title?: string; excerpt?: string; name?: string; relativePath?: string } =
+          level === 3 ? this.#guard.metadata(root, file, true)
+          : level === 2 && !hidden(file.relativePath, file.identity) ? { name: file.name, relativePath: file.relativePath } : {}
+        const { title, excerpt, name, relativePath } = data
+        return { pending: suggestWithAI(suggestionEndpoint(this.config.aiEndpoint), this.config.aiModel, key, file,
+          { title, excerpt, name, relativePath }, controller.signal) }
+      })
+      const result = await request.pending
+      this.#unchanged(root)
+      this.#guard.verify(root, file)
+      if (!result) throw new ButlerError('SFB_AI_UNAVAILABLE', 'AI 服务未返回可用建议。离线预览仍可使用。', true)
+      return result
+    } finally {
+      this.#aiRequests.delete(controller)
+    }
   }
 
   search(id: string, query: {
     name?: string; extension?: string; category?: string; directory?: string; minSize?: number; maxSize?: number;
     modifiedAfter?: number; modifiedBefore?: number; offset?: number; limit?: number
   }, model = false) {
-    this.#readyScan(id, model)
-    const files = this.#store.entries(id, true).filter((file) =>
+    const { root } = this.#readyScan(id, model)
+    const files = this.#visibleFiles(id, root, model).filter((file) =>
       (!query.name || file.name.toLowerCase().includes(query.name.toLowerCase())) &&
       (!query.extension || file.extension === query.extension.replace(/^\./u, '').toLowerCase()) &&
       (!query.category || file.classification?.category === query.category) &&
@@ -434,7 +531,7 @@ export class Butler {
       if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
       this.#unchanged(root, model)
     }
-    const result = await planFor(this.#guard, root, scan, this.#store.entries(scanId, true),
+    const result = await planFor(this.#guard, root, scan, this.#visibleFiles(scanId, root, model),
       this.#store.rules(), options, this.config.planTtlSeconds, check)
     this.#store.transaction(() => {
       this.#unchanged(root, model)
@@ -455,6 +552,8 @@ export class Butler {
   async close() {
     if (this.#closed) return
     this.#closed = true
+    this.#abortAI()
+    clearInterval(this.#backupTimer)
     const operations = this.operations.close()
     for (const job of this.#jobs.values()) job.controller.abort()
     await Promise.allSettled([...this.#jobs.values()].map((job) => job.finished).concat([...this.#active].map(async (job) => { await job })))

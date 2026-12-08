@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Butler } from './butler.js'
 import { settings } from './config.js'
+import { stateDirectory, stateFailure } from './state.js'
 import { registerWeb } from './web.js'
 import { toolsFor } from './tools.js'
 import type { LogLevel, Settings } from './types.js'
@@ -15,10 +16,19 @@ export function apply(ctx: Context, options: Settings) {
 
   const levels: LogLevel[] = ['debug', 'info', 'warn', 'error']
   const threshold = levels.indexOf(config.logLevel)
-  const butler = new Butler(config, (level, event, details) => {
-    if (levels.indexOf(level) >= threshold) console[level]('[smart-file-butler]', event, JSON.stringify(details))
-  })
-  registerWeb(ctx, butler)
+  let butler: Butler
+  try {
+    butler = new Butler(config, (level, event, details) => {
+      if (levels.indexOf(level) >= threshold) console[level]('[smart-file-butler]', event, JSON.stringify(details))
+    })
+  } catch (error) {
+    const failure = stateFailure(error)
+    if (!failure) throw error
+    console.error('[smart-file-butler]', failure.code, failure.message)
+    if (config.uiEnabled) registerWeb(ctx, { path: stateDirectory(config.stateDir), error: failure })
+    return
+  }
+  if (config.uiEnabled) registerWeb(ctx, butler)
   ctx.effect(() => {
     const unregister: Array<() => void> = []
     try {

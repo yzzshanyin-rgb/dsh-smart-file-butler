@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Butler } from '../dist/butler.js'
 import { settings } from '../dist/config.js'
-import { canMove } from '../dist/guard.js'
+import { canMove, Guard } from '../dist/guard.js'
+import { Store } from '../dist/store.js'
+import { sealPlan } from '../dist/plans.js'
 import { resolvedPath } from './fixture.mjs'
 
 const moveOptions = { skip: !process.env.SFB_TEST_WRITES || !canMove() }
@@ -47,6 +49,63 @@ test('目录授权缺省只读，伪造审批和其他主体均无法提交', as
   assert.throws(() => butler.operations.approve(plan.id, plan.digest, subject), { code: 'SFB_READ_ONLY_ROOT' })
   assert.throws(() => butler.operations.start(plan.id, plan.digest, '0'.repeat(43), subject), { code: 'SFB_APPROVAL_REQUIRED' })
   assert.equal(await readFile(join(rootPath, '源.txt'), 'utf8'), 'unchanged')
+})
+
+test('目录能力检查在审批前识别无写权限的目录', moveOptions, async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  await writeFile(join(rootPath, 'file.txt'), 'intact')
+  const plan = await planned(butler, root)
+  const writable = butler.rootCapability(root.id)
+  assert.equal(writable.canExecute, true, JSON.stringify(writable))
+  assert.equal(writable.sandbox, true)
+  await chmod(rootPath, 0o500)
+  try {
+    const restricted = butler.rootCapability(root.id)
+    assert.equal(restricted.canPreview, true)
+    assert.equal(restricted.canExecute, false)
+    assert.throws(() => butler.operations.approve(plan.id, plan.digest, subject), { code: 'SFB_PERMISSION_DENIED' })
+  } finally {
+    await chmod(rootPath, 0o700)
+  }
+})
+
+test('已启动的批次跨过审批和预览期限仍完成，新增预览不会清理正在执行的计划', moveOptions, async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await Promise.all(['a.txt', 'b.txt'].map((name) => writeFile(join(rootPath, name), name)))
+  const plan = await planned(butler, root)
+  const batch = submit(butler, plan)
+  const clock = t.mock.method(Date, 'now', () => plan.expiresAt + 1000)
+  try {
+    const store = new Store(config.stateDir, new Guard(config.stateDir))
+    try {
+      const { digest: _digest, ...old } = plan
+      store.addPlan(sealPlan({ ...old, id: randomUUID(), createdAt: Date.now(), expiresAt: Date.now() + 1000 }))
+    } finally {
+      store.close()
+    }
+    assert.throws(() => butler.plan(plan.id), { code: 'SFB_PLAN_EXPIRED' })
+    const finished = await butler.operations.wait(batch.id)
+    assert.equal(finished.successCount, 2)
+    assert.equal(finished.status, 'completed')
+  } finally {
+    clock.mock.restore()
+  }
+})
+
+test('执行中撤回目录写权限会停止余下文件', moveOptions, async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  await Promise.all(['a.txt', 'b.txt'].map((name) => writeFile(join(rootPath, name), name)))
+  const plan = await planned(butler, root)
+  const move = Guard.prototype.move
+  t.mock.method(Guard.prototype, 'move', function (...args) {
+    const result = move.apply(this, args)
+    setImmediate(() => butler.updateRoot(root.id, { maxDepth: 6, exclude: [], allowWrite: false, shareMetadata: false }))
+    return result
+  })
+  const done = await butler.operations.wait(submit(butler, plan).id)
+  assert.equal(done.status, 'cancelled')
+  assert.equal(done.successCount, 1)
+  assert.equal(await readFile(join(rootPath, 'b.txt'), 'utf8'), 'b.txt')
 })
 
 test('人工审批绑定主体和内容，改动需要重审，重复提交仅返回原批次', moveOptions, async (t) => {
@@ -159,7 +218,7 @@ for (const point of ['before-move', 'after-move']) {
     const child = spawnSync(process.execPath, ['test/recovery-child.mjs', config.stateDir, plan.id, point], {
       cwd: resolvedPath, encoding: 'utf8', timeout: 10_000,
     })
-    assert.equal(child.status, 86, child.stderr)
+    assert.equal(child.signal, 'SIGKILL', child.stderr)
     const reopened = new Butler(config)
     t.after(() => reopened.close())
     const batch = reopened.history()[0]
@@ -167,10 +226,45 @@ for (const point of ['before-move', 'after-move']) {
     const moved = point === 'after-move'
     assert.equal(entry.state, moved ? 'succeeded' : 'skipped')
     assert.ok(batch.finishedAt)
+    assert.equal(reopened.recovery(0, 25)[0].id, batch.id)
+    const check = reopened.operations.inspect(batch.id, 0, 25)
+    assert.equal(check.entries[0].sourceState, moved ? 'missing' : 'matches')
+    assert.equal(check.entries[0].targetState, moved ? 'matches' : 'missing')
+    assert.equal(check.canRetry, !moved)
+    if (!moved) {
+      const retry = reopened.operations.retryPreview(batch.id)
+      assert.notEqual(retry.id, plan.id)
+      assert.equal(retry.operationCount, 1)
+      assert.equal(await readFile(join(rootPath, 'file.txt'), 'utf8'), 'content')
+    }
     assert.equal(await readFile(join(rootPath, moved ? '文档/file.txt' : 'file.txt'), 'utf8'), 'content')
     await assert.rejects(readFile(join(rootPath, moved ? 'file.txt' : '文档/file.txt')), { code: 'ENOENT' })
   })
 }
+
+test('状态不明的路径冻结跨重叠目录和重新授权生效', moveOptions, async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await writeFile(join(rootPath, 'file.txt'), 'initial')
+  const plan = await planned(butler, root)
+  await butler.close()
+  const child = spawnSync(process.execPath, ['test/recovery-child.mjs', config.stateDir, plan.id, 'before-move'], {
+    cwd: resolvedPath, encoding: 'utf8', timeout: 10_000,
+  })
+  assert.equal(child.signal, 'SIGKILL', child.stderr)
+  await writeFile(join(rootPath, 'file.txt'), 'changed')
+  const reopened = new Butler(config)
+  t.after(() => reopened.close())
+  const old = reopened.recovery(0, 25)[0]
+  assert.equal(old.recoveryCount, 1)
+  assert.equal(reopened.operations.inspect(old.id, 0, 25).entries[0].sourceState, 'differs')
+  assert.equal(reopened.revoke(root.id), true)
+  const parent = reopened.authorize(join(rootPath, '..'), 6, ['state', 'outside'], false, true)
+  const fresh = await planned(reopened, parent)
+  const result = await reopened.operations.wait(submit(reopened, fresh).id)
+  assert.equal(result.successCount, 0)
+  assert.equal(reopened.batch(result.id).entries[0].code, 'SFB_RECOVERY_REQUIRED')
+  assert.equal(await readFile(join(rootPath, 'file.txt'), 'utf8'), 'changed')
+})
 
 test('80 文件演示完成扫描、去重、预览、执行与恢复', moveOptions, async (t) => {
   const { butler, root, rootPath } = await fixture(t)

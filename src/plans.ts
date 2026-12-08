@@ -118,10 +118,13 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
       else if (template || mode === 'rename') directory = directoryName(file.relativePath)
       else return skip(operation, '文件类型未知，保留原位置。')
     }
-    const usesDate = /\{(?:year|month|date)\}/u.test(directory) || /\{(?:year|month|date)\}/u.test(template ?? '')
+    const dateVariable = /\{(?:year|month|date)\}/u
+    const usesDate = dateVariable.test(directory) || dateVariable.test(template ?? '')
+    const privateIndex = options.dateSource === 'document' ? directory.split('/').findIndex((part) => dateVariable.test(part)) : -1
     directory = directoryFor(directory, file, category, options.dateSource)
     if (template?.includes('{title}') || (options.dateSource === 'document' && usesDate)) {
       operation.contentDerived = true
+      if (privateIndex >= 0) operation.privateDirectory = directory.split('/').slice(0, privateIndex + 1).join('/')
     }
     const name = template ? rename(file, template, category, sequence, options.dateSource) : file.name
     const target = directory ? `${directory}/${name}` : name
@@ -208,6 +211,7 @@ export interface PlanEdit {
   id: string
   selected: boolean
   target?: string
+  privateName?: boolean
 }
 
 export function sealPlan(content: Omit<Plan, 'digest'>): Plan {
@@ -227,7 +231,7 @@ export function editPlan(guard: Guard, root: Root, plan: Plan, edits: PlanEdit[]
     if (!target || target === operation.source) {
       return skip(operation, '未选择不同的目标位置。')
     }
-    const candidate = { ...operation, target }
+    const candidate = { ...operation, target, ...(edit?.privateName ? { contentDerived: true } : {}) }
     try {
       parts(target, true)
       if (guard.excluded(root, target, true)) {

@@ -136,16 +136,36 @@ static int restrict_writes(const char *root, const char *src, const char *dst) {
   return result == 0 ? OK : UNSUPPORTED;
 }
 
+static bool supported_volume(const struct statfs *fs, long case_sensitive) {
+  return (fs->f_flags & MNT_LOCAL) && !(fs->f_flags & MNT_RDONLY) &&
+    (!strcmp(fs->f_fstypename, "apfs") || !strcmp(fs->f_fstypename, "hfs")) && case_sensitive == 0;
+}
+
+static int probe(const char *root) {
+  if (!matches_path(ROOT_FD, root)) return SOURCE_CHANGED;
+  struct statfs fs;
+  if (fstatfs(ROOT_FD, &fs) < 0) return DENIED;
+  const long case_sensitive = fpathconf(ROOT_FD, _PC_CASE_SENSITIVE);
+  const bool writable = faccessat(ROOT_FD, ".", W_OK | X_OK, AT_EACCESS) == 0;
+  char *error = NULL;
+  const bool sandbox = sandbox_init_with_parameters(
+    "(version 1) (allow default) (deny file-write*)", 0, (const char *const[]){ NULL }, &error) == 0;
+  if (error) sandbox_free_error(error);
+  printf("%s %ld %d %d %d %d %d\n", fs.f_fstypename, case_sensitive,
+    !!(fs.f_flags & MNT_LOCAL), !!(fs.f_flags & MNT_REMOVABLE), !!(fs.f_flags & MNT_RDONLY), writable, sandbox);
+  if (!sandbox || !supported_volume(&fs, case_sensitive)) return UNSUPPORTED;
+  return writable ? OK : DENIED;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--probe") && argv[2][0] == '/') return probe(argv[2]);
   if (argc != 5 || argv[1][0] != '/' || !relative_path(argv[2]) || !relative_path(argv[3])) return DENIED;
   const char *root = argv[1], *source = argv[2], *target = argv[3];
   char from[2048], to[2048], target_copy[1024];
   if (snprintf(from, sizeof from, "%s/%s", root, source) >= (int)sizeof from ||
       snprintf(to, sizeof to, "%s/%s", root, target) >= (int)sizeof to) return DENIED;
   struct statfs fs;
-  if (fstatfs(ROOT_FD, &fs) < 0 || !(fs.f_flags & MNT_LOCAL) ||
-      (strcmp(fs.f_fstypename, "apfs") && strcmp(fs.f_fstypename, "hfs")) ||
-      fpathconf(ROOT_FD, _PC_CASE_SENSITIVE) != 0) return UNSUPPORTED;
+  if (fstatfs(ROOT_FD, &fs) < 0 || !supported_volume(&fs, fpathconf(ROOT_FD, _PC_CASE_SENSITIVE))) return UNSUPPORTED;
   int result = restrict_writes(root, from, to);
   if (result != OK) return result;
 

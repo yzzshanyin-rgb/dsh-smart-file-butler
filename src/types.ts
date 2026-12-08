@@ -16,6 +16,7 @@ export interface Settings {
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 export type Log = (level: LogLevel, event: string, details: object) => void
+export type PrivacyLevel = 0 | 1 | 2 | 3
 
 export interface Root {
   id: string
@@ -24,6 +25,8 @@ export interface Root {
   maxDepth: number
   exclude: string[]
   shareMetadata: boolean
+  aiPrivacy?: PrivacyLevel
+  needsReauthorization?: boolean
   allowWrite?: boolean
   revision?: string
 }
@@ -123,6 +126,7 @@ export interface Operation {
   selected: boolean
   reversesId?: string
   contentDerived?: boolean
+  privateDirectory?: string
 }
 
 export interface Plan {
@@ -167,6 +171,7 @@ export interface Batch {
   startedAt: number
   finishedAt?: number
   status: BatchState
+  interrupted?: boolean
   operationCount: number
   successCount: number
   failedCount: number

@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { readMetadata } from './metadata.js'
-import { ButlerError } from './types.js'
+import { ButlerError, errorCode } from './types.js'
 import type { FileRecord, Operation, Root } from './types.js'
 
 type Entry = [string, 'directory' | 'file' | 'other' | 'error']
@@ -16,8 +16,20 @@ interface NativePaths {
   openChild(fd: number, name: string, directory: boolean): number
   descriptorPath(fd: number): string
   mountId(fd: number): bigint
-  tryLock(fd: number): boolean
+  tryLock(fd: number, shared: boolean): boolean
   listChildren(fd: number, limit: number): Entry[] & { truncated: boolean }
+}
+
+export interface RootCapability {
+  platform: NodeJS.Platform
+  arch: string
+  readable: boolean
+  canPreview: boolean
+  canExecute: boolean
+  code?: string
+  volume?: { filesystem: string; caseSensitive: boolean | null; local: boolean; removable: boolean; readOnly: boolean }
+  sandbox?: boolean
+  filesystemWritable?: boolean
 }
 
 const require = createRequire(import.meta.url)
@@ -216,7 +228,7 @@ export class Guard {
     }
   }
 
-  lock(path: string) {
+  lock(path: string, shared = false) {
     const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
     try {
       const info = fstatSync(fd)
@@ -224,7 +236,7 @@ export class Guard {
           (process.getuid && info.uid !== process.getuid())) {
         throw new ButlerError('SFB_STATE_UNSAFE', '操作锁必须是当前用户的私有文件。')
       }
-      if (this.#native.tryLock(fd)) return fd
+      if (this.#native.tryLock(fd, shared)) return fd
     } catch (error) {
       closeSync(fd)
       throw error
@@ -239,6 +251,40 @@ export class Guard {
       return fingerprint(fstatSync(fd, { bigint: true }))
     } finally {
       closeSync(fd)
+    }
+  }
+
+  capability(root: Root): RootCapability {
+    const result: RootCapability = {
+      platform: process.platform, arch: process.arch, readable: false, canPreview: false, canExecute: false,
+    }
+    try {
+      const fd = this.open(root, '', true)
+      try {
+        result.readable = result.canPreview = true
+        if (!canMove()) return { ...result, code: 'SFB_PLATFORM_UNSUPPORTED' }
+        const probe = spawnSync(helper, ['--probe', root.path], {
+          stdio: ['ignore', 'pipe', 'ignore', fd], encoding: 'utf8', timeout: 3000, maxBuffer: 1024,
+        })
+        const fields = /^(\w+) (-1|0|1) ([01]) ([01]) ([01]) ([01]) ([01])$/u.exec(probe.stdout?.trim() ?? '')
+        if (fields) {
+          const [, filesystem, sensitive, local, removable, readOnly, writable, sandbox] = fields
+          result.volume = {
+            filesystem: filesystem!, caseSensitive: sensitive === '-1' ? null : sensitive === '1',
+            local: local === '1', removable: removable === '1', readOnly: readOnly === '1',
+          }
+          result.sandbox = sandbox === '1'
+          result.filesystemWritable = writable === '1'
+        }
+        if (probe.status === 1) return { ...result, code: 'SFB_FILE_CHANGED' }
+        if (probe.status === 3) return { ...result, code: 'SFB_PERMISSION_DENIED' }
+        if (probe.status !== 0 || !fields) return { ...result, code: 'SFB_PLATFORM_UNSUPPORTED' }
+        return root.allowWrite ? { ...result, canExecute: true } : { ...result, code: 'SFB_READ_ONLY_ROOT' }
+      } finally {
+        closeSync(fd)
+      }
+    } catch (error) {
+      return { ...result, code: errorCode(error) }
     }
   }
 

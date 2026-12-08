@@ -2,7 +2,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InferArgs, JsonValue, ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { Butler } from './butler.js'
 import { ButlerError, errorCode } from './types.js'
-import type { FileRecord, Plan } from './types.js'
+import type { FileRecord, Operation, Plan } from './types.js'
 
 const rootId = { type: 'string', required: true, description: '已授权且允许模型访问元数据的目录 ID' } as const
 const scanId = { type: 'string', required: true, description: '扫描 ID' } as const
@@ -49,19 +49,26 @@ function bounded(value: number | undefined, fallback: number, max: number) {
   return Math.min(Math.max(value ?? fallback, 0), max)
 }
 
-function preview(plan: Plan, offset = 0, limit = 25) {
+function publicOperation(operation: Operation, hide: (path: string, identity?: string) => boolean, undo: boolean) {
+  const { fingerprint, privateDirectory: _directory, ...visible } = operation
+  const identity = fingerprint.split(':', 2).join(':')
+  const hideSource = hide(operation.source, identity) || (undo && operation.contentDerived)
+  const hideTarget = operation.target && (operation.contentDerived || hide(operation.target, identity))
+  if (!hideSource && !hideTarget) return visible
+  return { ...visible, ...(hideSource && { source: '本机路径' }), ...(hideTarget && { target: null }),
+    reason: '受隐私保护的路径可在文件管家中查看。' }
+}
+
+function preview(butler: Butler, plan: Plan, offset = 0, limit = 25) {
   const { operations, ...summary } = plan
+  const hide = butler.privatePaths(plan.rootId)
   return {
     ...summary, total: operations.length,
     moves: operations.filter((operation) => operation.type === 'MOVE').length,
     renames: operations.filter((operation) => operation.type === 'RENAME').length,
     skipped: operations.filter((operation) => operation.type === 'SKIP').length,
     conflicts: operations.filter((operation) => operation.conflict).length,
-    operations: operations.slice(offset, offset + limit).map(({ fingerprint: _fingerprint, ...operation }) =>
-      operation.contentDerived ? {
-        ...operation, target: null, ...(plan.undoBatchId && { source: '本机路径' }),
-        reason: '内容生成的标题建议可在本机查看。',
-      } : operation),
+    operations: operations.slice(offset, offset + limit).map((operation) => publicOperation(operation, hide, !!plan.undoBatchId)),
   }
 }
 
@@ -109,31 +116,27 @@ export function toolsFor(butler: Butler) {
       category: { type: 'string', enum: ['文档', '表格', '演示文稿', '图片', '视频', '音频', '压缩包', '安装包', '代码', '其他'] },
       subcategory: { type: 'string' }, relativeDirectory: { type: 'string' }, extension: { type: 'string' },
     }, async ({ scanId, organizationMode, ...options }, signal) => {
-      return preview(await butler.createPlan(scanId, { ...options, mode: organizationMode }, true, signal))
+      return preview(butler, await butler.createPlan(scanId, { ...options, mode: organizationMode }, true, signal))
     }),
     modelTool('plan_detail', '分页查看未过期的整理预览、冲突和建议原因。', {
       planId: { type: 'string', required: true }, ...page,
-    }, ({ planId, ...parameters }) => preview(butler.plan(planId, true), ...paging(parameters))),
+    }, ({ planId, ...parameters }) => preview(butler, butler.plan(planId, true), ...paging(parameters))),
     modelTool('history', '分页查询已授权共享目录的整理与恢复历史，路径均为相对路径。', {
       batchId: { type: 'string' }, ...page,
     }, ({ batchId, ...parameters }) => {
       const [offset, limit] = paging(parameters)
       if (!batchId) return butler.history(offset, limit, undefined, true).map(({ rootPath: _rootPath, ...batch }) => batch)
       const { rootPath: _rootPath, entries, ...batch } = butler.batch(batchId, offset, limit, true)
+      const hide = butler.privatePaths(batch.rootId)
       return {
         ...batch,
-        entries: entries.map(({ committedFingerprint: _confirmed, operation, ...entry }) => {
-          const { fingerprint: _fingerprint, ...publicOperation } = operation
-          return { ...entry, operation: publicOperation.contentDerived
-            ? { ...publicOperation, target: null, ...(batch.kind === 'undo' && { source: '本机路径' }),
-              reason: '内容生成的目标可在本机查看。' }
-            : publicOperation }
-        }),
+        entries: entries.map(({ committedFingerprint: _confirmed, operation, ...entry }) =>
+          ({ ...entry, operation: publicOperation(operation, hide, batch.kind === 'undo') })),
       }
     }),
     modelTool('undo_preview', '根据整理历史生成撤销预览。请在文件管家 Web 界面审查并确认。', {
       batchId: { type: 'string', required: true },
-    }, ({ batchId }) => preview(butler.undoPreview(batchId, true))),
+    }, ({ batchId }) => preview(butler, butler.undoPreview(batchId, true))),
     modelTool('search', '在已完成的扫描索引中按文件名和元数据筛选。修改时间使用 Unix 毫秒时间戳。', {
       scanId, ...page,
       name: { type: 'string' }, extension: { type: 'string' }, category: { type: 'string' },

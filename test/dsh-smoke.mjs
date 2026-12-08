@@ -19,6 +19,7 @@ const input = join(fixture, 'files')
 const report = join(fixture, 'report.json')
 const dshHome = join(fixture, 'dsh-home')
 const patch = join(fixture, 'probe.yml')
+const diagnostics = process.env.SFB_TEST_CORRUPT === '1'
 let host
 let exit
 
@@ -27,7 +28,9 @@ try {
   await mkdir(input)
   const butler = new Butler(settings({ stateDir }))
   const root = butler.authorize(input, 6, [], true, Boolean(process.env.SFB_TEST_BROWSER))
+  if (diagnostics) butler.backup()
   await butler.close()
+  if (diagnostics) await writeFile(join(stateDir, 'butler.sqlite3'), 'simulated database corruption')
   await writeFile(join(input, 'a.txt'), 'test only')
   await writeFile(join(input, 'b.txt'), 'test only')
   await writeFile(patch, `- insert:\n    - id: smart-file-butler-probe\n      name: ${JSON.stringify(join(resolvedPath, 'test', 'dsh-probe.mjs'))}\n`)
@@ -44,24 +47,44 @@ try {
     assert.equal(installed.status, 0, installed.stderr || installed.stdout || installed.error?.message)
   }
   const overlays = pack ? [] : ['--patch', join(resolvedPath, 'cordis.dev.yml')]
-  host = spawn(dsh, ['web', ...overlays, '--patch', patch, '--host', '127.0.0.1', '--port', String(port), '--no-open'],
+  const probe = diagnostics ? [] : ['--patch', patch]
+  host = spawn(dsh, ['web', ...overlays, ...probe, '--host', '127.0.0.1', '--port', String(port), '--no-open'],
     { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let log = ''
   for (const stream of [host.stdout, host.stderr]) {
     stream.on('data', (chunk) => { log = (log + chunk.toString()).slice(-12_000) })
   }
   exit = once(host, 'exit')
-  const result = await waitForReport(host, report)
   const redact = (value) => value.replace(/([?&](?:token|code)=)[^&\s]+/giu, '$1[redacted]')
+  let result
+  if (diagnostics) {
+    const ready = /[?&]token=/u
+    for (let attempt = 0; attempt < 150 && host.exitCode === null && !ready.test(log); attempt++) {
+      await setTimeout(100)
+    }
+    assert.ok(ready.test(log), redact(log))
+    result = { ok: log.includes('SFB_STATE_CORRUPT') }
+  } else {
+    result = await waitForReport(host, report)
+  }
   const safeLog = redact(log)
   assert.equal(result?.ok, true, JSON.stringify(result) + '\n' + safeLog)
   let browser
   try {
-    if (process.env.SFB_TEST_BROWSER) browser = await verifyBrowser(port, log, input)
+    if (process.env.SFB_TEST_BROWSER || diagnostics) browser = await verifyBrowser(port, log, input, diagnostics)
   } catch (error) {
     throw new Error(redact(error.stack || String(error)))
   }
-  console.log(JSON.stringify({ dsh: version.stdout.trim(), mode: pack ? 'bundle' : 'overlay', ...result, browser }))
+  if (diagnostics) {
+    const resumed = new Butler(settings({ stateDir }))
+    try {
+      assert.equal(resumed.database().restored, true)
+      assert.equal(resumed.roots().find((entry) => entry.id === root.id)?.needsReauthorization, true)
+    } finally {
+      await resumed.close()
+    }
+  }
+  console.log(JSON.stringify({ dsh: version.stdout.trim(), mode: pack ? 'bundle' : 'overlay', ...result, browser, diagnostics }))
 } finally {
   if (host?.exitCode === null) host.kill('SIGTERM')
   if (exit) await exit

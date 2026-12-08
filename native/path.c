@@ -172,12 +172,14 @@ static napi_value list_children(napi_env env, napi_callback_info info) {
 }
 
 static napi_value try_lock(napi_env env, napi_callback_info info) {
-  napi_value arg, result;
-  size_t count = 1;
+  napi_value args[2], result;
+  size_t count = 2;
   int32_t fd;
-  napi_get_cb_info(env, info, &count, &arg, NULL, NULL);
-  if (count != 1 || napi_get_value_int32(env, arg, &fd) != napi_ok) return fail(env, EINVAL);
-  const int locked = flock(fd, LOCK_EX | LOCK_NB);
+  bool shared;
+  napi_get_cb_info(env, info, &count, args, NULL, NULL);
+  if (count != 2 || napi_get_value_int32(env, args[0], &fd) != napi_ok ||
+      napi_get_value_bool(env, args[1], &shared) != napi_ok) return fail(env, EINVAL);
+  const int locked = flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB);
   if (locked < 0 && errno != EWOULDBLOCK && errno != EAGAIN) return fail(env, errno);
   napi_get_boolean(env, locked == 0, &result);
   return result;

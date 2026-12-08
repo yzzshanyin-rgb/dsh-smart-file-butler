@@ -1,6 +1,7 @@
 const panel = document.querySelector('#panel')
 const rootPicker = document.querySelector('#root')
 const notice = document.querySelector('#notice')
+const problem = document.querySelector('#problem')
 const nonce = document.querySelector('meta[name=sfb-nonce]').content
 const pageSize = 25
 const state = { view: 'overview', roots: [], root: null, scan: null, plan: null, batch: null, offset: 0 }
@@ -8,14 +9,20 @@ const statuses = {
   pending: '等待中', running: '进行中', completed: '已完成', partial: '部分完成', failed: '失败',
   cancelled: '已取消', skipped: '跳过', succeeded: '成功', undone: '已撤销',
   prepared: '已记录意图', needs_recovery: '待核实', MOVE: '移动', RENAME: '重命名', SKIP: '保留',
+  missing: '不存在', matches: '与记录一致', differs: '与记录不同', unavailable: '无法读取', not_applicable: '—',
 }
 
 function showError(error) {
-  notify(error.message, true)
+  problem.hidden = false
+  problem.replaceChildren(el('strong', error.message), error.hint ? el('p', error.hint) : el('p'),
+    error.code ? el('small', error.code) : el('small'),
+    toolbar(
+      ['database', 'recovery'].includes(error.category) ? button('前往异常恢复', () => view('recovery')) : null,
+      button('关闭提示', () => { problem.hidden = true }),
+    ))
 }
 
-function notify(message, error = false) {
-  notice.className = error ? 'error' : ''
+function notify(message) {
   notice.textContent = message
   clearTimeout(notice.timer)
   notice.timer = setTimeout(() => { notice.textContent = '' }, 6500)
@@ -29,7 +36,10 @@ async function api(action, args = {}) {
     credentials: 'same-origin',
   })
   const content = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(content.error?.message ?? `无法连接文件管家（${response.status}）`)
+  if (!response.ok) {
+    const { code, category, hint, retryable, message } = content.error ?? {}
+    throw Object.assign(new Error(message ?? `无法连接文件管家（${response.status}）`), { code, category, hint, retryable })
+  }
   return content.data
 }
 
@@ -130,6 +140,7 @@ function view(name, value) {
   state.view = name
   state.offset = 0
   if (name === 'history') state.batch = value ?? null
+  if (name === 'recovery') state.recoveryBatch = value ?? null
   if (name === 'plan' && value) state.plan = value
   if (name === 'scan' && value) state.scan = value
   return render()
@@ -155,10 +166,18 @@ function latest(list, id) {
 }
 
 async function overview() {
-  if (!state.root) return section(null, el('p', '添加一个文件夹后即可开始扫描。'), button('添加目录', () => view('settings'), 'primary'))
+  const recovery = await api('recovery', { limit: 1 })
+  const attention = recovery.length || state.database?.restored ? section('需要核对',
+    el('p', state.database?.restored ? '数据库已从备份恢复，请核对操作历史并重新确认目录权限。' : '有中断或待核实的整理批次。'),
+    button('打开异常恢复', () => view('recovery'))) : null
+  if (!state.root) return add(el('div'), attention,
+    section(null, el('p', '添加一个文件夹后即可开始扫描。'), button('添加目录', () => view('settings'), 'primary')))
+  if (currentRoot()?.needsReauthorization) return add(el('div'), attention, section('确认目录权限',
+    el('p', `要使用从备份恢复的索引，请先确认对 ${currentRoot().path} 的只读授权。`),
+    button('查看目录权限', () => view('settings'), 'primary')))
   const result = await api('overview', { rootId: state.root })
   const found = result.scans[0]
-  return add(el('div'), metrics(
+  return add(el('div'), attention, metrics(
     ['目录权限', currentRoot()?.allowWrite ? '允许整理' : '只读'],
     ['上次扫描', date(found?.finishedAt)],
     ['已索引文件', found?.files ?? '—'],
@@ -269,7 +288,15 @@ async function planView() {
       await page(0)
     }, 'primary', !eligible)), field('已有预览', picked)))
   if (!state.plan) return container
-  const plan = await api('plan-detail', { planId: state.plan, limit: pageSize, offset: state.offset })
+  let plan
+  try {
+    plan = await api('plan-detail', { planId: state.plan, limit: pageSize, offset: state.offset })
+  } catch (error) {
+    if (error.code !== 'SFB_PLAN_EXPIRED' && error.code !== 'SFB_PLAN_NOT_FOUND') throw error
+    container.append(section(null, el('p', error.message, 'error'), el('p', '请用上方设置重新生成预览。')))
+    return container
+  }
+  const capability = await api('root-capability', { rootId: plan.rootId })
   const used = plans.find((item) => item.id === plan.id)?.batchId
   if (used) {
     container.append(section(null, el('p', '此预览已有执行记录。'), button('查看结果', () => view('history', used))))
@@ -283,15 +310,19 @@ async function planView() {
     const target = input('text', item.target ?? '', '填写相对目标路径')
     target.setAttribute('aria-label', `${item.source} 的目标位置`)
     target.readOnly = Boolean(plan.undoBatchId)
+    let privateName = false
     const change = () => dirty.set(item.id, {
-      id: item.id, selected: check.control.checked, target: target.value !== (item.target ?? '') ? target.value : undefined,
+      id: item.id, selected: check.control.checked, target: target.value !== (item.target ?? '') ? target.value : undefined, privateName,
     })
     check.control.addEventListener('change', change)
     target.addEventListener('input', change)
     edits.push({ item, check: check.control, change })
-    const ai = state.ai && !plan.undoBatchId && button('AI 建议', async () => {
-      if (!confirm(`将此文件的标题和至多 800 个字符的内容片段发送至 ${state.ai.host}（${state.ai.model}）？`)) return
-      const suggestion = await api('ai', { scanId: plan.scanId, fileId: item.fileId })
+    const level = state.roots.find((root) => root.id === plan.rootId)?.aiPrivacy ?? 0
+    const ai = state.ai && level > 0 && !plan.undoBatchId && button('AI 建议', async () => {
+      const fields = ['类型、大小和修改时间', '类型、大小、修改时间及获许可的文件名和相对路径',
+        '类型、大小、修改时间及标题或至多 800 个字符的内容片段'][level - 1]
+      if (!confirm(`将此文件的${fields}发送至 ${state.ai.host}（${state.ai.model}）？\n已发送的数据无法由插件撤回。`)) return
+      const suggestion = await api('ai', { scanId: plan.scanId, fileId: item.fileId, level })
       if (suggestion.source !== 'ai') { notify('已使用离线规则建议。'); return }
       const current = target.value || item.source
       const slash = current.lastIndexOf('/')
@@ -299,6 +330,7 @@ async function planView() {
         slash < 0 ? '' : current.slice(0, slash)
       const name = suggestion.name || current.slice(slash + 1)
       target.value = folder ? `${folder}/${name}` : name
+      privateName = true
       check.control.checked = true
       change()
       notify('建议已填入，请核对并保存本页。')
@@ -322,6 +354,7 @@ async function planView() {
   container.append(section(plan.undoBatchId ? '撤销预览' : '操作预览',
     metrics(['列出文件', plan.total], ['移动', plan.moves], ['重命名', plan.renames], ['未选择', plan.total - plan.operationCount], ['冲突', plan.conflicts]),
     ...(plan.warnings ?? []).map((text) => el('p', text, 'error')),
+    capability.canExecute ? null : el('p', capabilityMessage(capability), 'muted'),
     toolbar(
       button('全选可用项', async () => {
         const current = await save()
@@ -341,7 +374,7 @@ async function planView() {
         state.plan = null
         await render()
       }),
-      button(plan.undoBatchId ? '确认撤销' : '确认执行', approve, 'primary', !currentRoot()?.allowWrite || !state.writable),
+      button(plan.undoBatchId ? '确认撤销' : '确认执行', approve, 'primary', !capability.canExecute || !plan.operationCount),
     ),
     table(['选择', '原路径', '目标路径', '类型', '依据与冲突'], rows),
     toolbar(
@@ -353,8 +386,9 @@ async function planView() {
   return container
 }
 
-async function history() {
-  if (!state.batch) {
+async function history(recovering = false) {
+  const batchId = recovering ? state.recoveryBatch : state.batch
+  if (!batchId) {
     const batches = await api('history', { offset: state.offset, limit: pageSize + 1 })
     return section(null, toolbar(button('清理过期记录', async () => {
       notify(`已清理 ${(await api('cleanup')).deleted} 条记录。`)
@@ -366,13 +400,22 @@ async function history() {
     toolbar(button('上一页', () => page(state.offset - pageSize), '', !state.offset),
       button('下一页', () => page(state.offset + pageSize), '', batches.length <= pageSize)))
   }
-  const batch = await api('batch', { batchId: state.batch, offset: state.offset, limit: pageSize })
+  const batch = await api(recovering ? 'recovery-detail' : 'batch', { batchId, offset: state.offset, limit: pageSize })
   if (batch.status === 'running') schedule()
   return section(batch.kind === 'undo' ? '撤销结果' : '整理结果', el('p', batch.rootPath),
     metrics(['状态', pretty(batch.status)], ['成功', batch.successCount], ['失败', batch.failedCount], ['跳过', batch.skippedCount], ['待核实', batch.recoveryCount]),
-    toolbar(button('返回历史', () => view('history')),
+    toolbar(button(recovering ? '返回异常恢复' : '返回历史', () => view(recovering ? 'recovery' : 'history')),
       batch.status === 'running' ? button('停止未开始的操作', async () => { await api('batch-cancel', { batchId: batch.id }); await render() }) : null,
       batch.recoveryCount ? button('核实文件状态', async () => { await api('reconcile', { batchId: batch.id }); await render() }) : null,
+      recovering
+        ? button('刷新磁盘状态', render)
+        : button('检查当前磁盘状态', () => view('recovery', batch.id)),
+      batch.canRetry ? button('预览未执行项', async () => {
+        const plan = await api('recovery-retry', { batchId: batch.id })
+        state.root = batch.rootId
+        rootPicker.value = batch.rootId
+        await view('plan', plan.id)
+      }) : null,
       button('导出 JSON 报告', async () => {
         const report = await api('report', { batchId: batch.id })
         const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }))
@@ -390,30 +433,106 @@ async function history() {
         rootPicker.value = root.id
         await view('plan', undo.id)
       }, 'primary') : null),
-    table(['原位置', '目标', '结果', '详情'], batch.entries.map((entry) =>
-      [entry.operation.source, entry.operation.target, pretty(entry.state), entry.code ?? date(entry.finishedAt)])),
+    table(['原位置', '目标', '结果', '详情', ...(recovering ? ['原位置现在', '目标现在'] : [])], batch.entries.map((entry) =>
+      [entry.operation.source, entry.operation.target, pretty(entry.state), entry.code ?? date(entry.finishedAt),
+        ...(recovering ? [pretty(entry.sourceState), pretty(entry.targetState)] : [])])),
     paging(batch.operationCount))
 }
 
-function rootForm(root) {
+async function recoveryView() {
+  if (state.recoveryBatch && !state.database?.degraded) return history(true)
+  const database = await api('database')
+  state.database = database
+  const backups = section('数据库备份',
+    database.degraded
+      ? el('p', `${database.message}（${database.code}）`, 'error')
+      : el('p', '备份包含扫描索引、规则和操作历史。系统每天保留一份备份，也可手动创建。', 'muted'),
+    database.restored ? el('p', '此数据库来自备份。请检查操作历史和磁盘状态，再按目录重新开放写入或模型访问。备份日期之后的操作可能需要用原数据库核对。') : null,
+    database.degraded ? el('p', '选择备份后请重启 DSH。原数据库及其日志会保留，真实文件继续保留在当前位置。')
+      : button('创建数据库备份', async () => { await api('database-backup'); await render() }),
+    database.backups.length ? table(['创建时间', '类型', '大小', '操作'], database.backups.map((backup) => [
+      date(backup.createdAt), backup.kind === 'migration' ? '升级前备份' : '常规备份', bytes(backup.bytes),
+      toolbar(button('校验备份', async () => {
+        await api('database-verify', { name: backup.name })
+        notify('备份完整性校验通过。')
+      }), database.degraded ? button('恢复此备份', async () => {
+        if (!confirm(`确认恢复 ${date(backup.createdAt)} 的数据库备份？恢复后请重启 DSH，核对文件和历史记录。`)) return
+        await api('database-restore', { name: backup.name })
+        state.restoreReady = true
+        await render()
+      }, '', state.restoreReady) : null),
+    ])) : el('p', '没有可选备份。', 'muted'),
+    state.restoreReady ? el('p', '已恢复数据库，请重启 DSH。', 'error') : null)
+  if (database.degraded) return backups
+  const batches = await api('recovery', { offset: state.offset, limit: pageSize + 1 })
+  return add(el('div'), section('中断与待核实批次',
+    batches.length ? table(['日期', '目录', '状态', '成功 / 未执行 / 待核实', ''], batches.slice(0, pageSize).map((batch) =>
+      [date(batch.startedAt), batch.rootPath, batch.interrupted ? '执行中断' : pretty(batch.status),
+        `${batch.successCount} / ${batch.skippedCount} / ${batch.recoveryCount}`,
+        button('检查批次', () => view('recovery', batch.id))])) : el('p', '暂无待核实或中断的批次。', 'muted'),
+    toolbar(button('上一页', () => page(state.offset - pageSize), '', !state.offset),
+      button('下一页', () => page(state.offset + pageSize), '', batches.length <= pageSize))), backups)
+}
+
+function capabilityMessage(capability) {
+  const { code, volume, sandbox } = capability
+  if (capability.canExecute) return '此目录通过安全执行检测。'
+  if (!capability.readable) return '无法读取已授权目录。请检查目录位置和系统权限。'
+  if (code === 'SFB_READ_ONLY_ROOT') return '此目录为只读授权，可扫描及生成预览。'
+  if (code === 'SFB_PERMISSION_DENIED') return '系统拒绝写入所选目录，请检查目录和系统访问权限。'
+  if (volume?.readOnly) return '此卷为只读，可扫描及生成预览。'
+  if (volume && !volume.local) return '网络卷仅支持扫描及生成预览。'
+  if (volume?.caseSensitive) return '区分大小写的卷仅支持扫描及生成预览。'
+  if (sandbox === false) return '系统写入沙箱不可用，当前仅支持扫描及生成预览。'
+  return '当前系统或文件系统仅支持扫描及生成预览。'
+}
+
+function rootForm(root, capability) {
+  if (root?.needsReauthorization) return section('确认恢复的目录',
+    el('p', root.path), el('p', '确认只读访问后，旧索引可以继续在本机查看。可以在核对历史后另行设置写入或模型访问权限。'),
+    toolbar(button('确认只读权限', async () => {
+      if (!confirm(`重新授予对 ${root.path} 的只读访问权限？`)) return
+      await api('root-reauthorize', { rootId: root.id })
+      await refreshRoots()
+      await render()
+    }, 'primary'), button('撤销授权', async () => {
+      if (!confirm('撤销此目录的访问授权和索引？')) return
+      await api('root-revoke', { rootId: root.id })
+      await refreshRoots()
+      await render()
+    }, 'danger')))
   const path = input('text', root?.path, '/…/业务资料')
   path.disabled = Boolean(root)
   const depth = input('number', root?.maxDepth ?? 6)
   depth.min = '0'
   depth.max = '64'
   const exclude = input('text', root?.exclude.join(', '), '缓存/**, drafts')
-  const share = checked('允许 DSH 模型查看文件元数据', root?.shareMetadata)
+  const privacy = select([['0', 'L0 完全离线'], ['1', 'L1 基础元数据'],
+    ['2', 'L2 文件名及相对路径'], ['3', 'L3 标题及内容片段']], String(root?.aiPrivacy ?? 0))
+  const share = checked('允许 DSH 模型查看文件元数据', root?.shareMetadata, Number(privacy.value) < 2)
+  privacy.addEventListener('change', () => {
+    share.control.disabled = Number(privacy.value) < 2
+    if (share.control.disabled) share.control.checked = false
+  })
   const write = checked('允许人工审批后整理', root?.allowWrite, !state.writable)
   return section(root ? '目录权限' : '添加目录',
     toolbar(field('绝对路径', path, true), field('最大扫描深度', depth), field('排除规则（逗号分隔）', exclude, true)),
-    toolbar(write.label, share.label),
-    el('p', '开启模型访问后，文件名和相对路径等元数据会进入 DSH 工具结果。', 'muted'),
+    capability ? section('目录能力',
+      metrics(['可读取', capability.readable ? '是' : '否'], ['可生成预览', capability.canPreview ? '是' : '否'],
+        ['可安全执行', capability.canExecute ? '是' : '否']),
+      el('p', capabilityMessage(capability)),
+      el('p', [`${capability.platform} / ${capability.arch}`, capability.volume?.filesystem,
+        capability.volume && (capability.volume.local ? capability.volume.removable ? '可移除本地卷' : '本地卷' : '网络卷'),
+        capability.volume?.caseSensitive !== null && capability.volume && (capability.volume.caseSensitive ? '区分大小写' : '不区分大小写')]
+        .filter(Boolean).join(' · '), 'muted')) : null,
+    toolbar(write.label, field('允许发送的 AI 数据级别', privacy), share.label),
+    el('p', 'DSH 模型访问需达到 L2 并单独开启。AI 建议逐文件确认发送。已发送的数据无法由插件撤回。', 'muted'),
     toolbar(button(root ? '保存目录设置' : '授权目录', async () => {
       if (root && !confirm('保存后，此目录的旧扫描索引和待执行计划将失效。')) return
       const result = await api(root ? 'root-update' : 'root-add', {
         path: path.value, rootId: root?.id,
         maxDepth: +depth.value, exclude: exclude.value.split(',').map((part) => part.trim()).filter(Boolean),
-        shareMetadata: share.control.checked, allowWrite: write.control.checked,
+        shareMetadata: !share.control.disabled && share.control.checked, allowWrite: write.control.checked, aiPrivacy: Number(privacy.value),
       })
       state.root = result.id
       state.scan = state.plan = null
@@ -432,6 +551,7 @@ function rootForm(root) {
 async function settingsView() {
   const rules = await api('rules')
   const root = currentRoot()
+  const capability = root ? await api('root-capability', { rootId: root.id }) : null
   const ruleForm = el('div')
   const categories = [['', '不限'], ...['文档', '表格', '演示文稿', '图片', '视频', '音频', '压缩包', '安装包', '代码', '其他'].map((text) => [text, text])]
   const openRule = (rule) => {
@@ -477,7 +597,7 @@ async function settingsView() {
         await render()
       }, 'primary')))
   }
-  return add(el('div'), rootForm(), root ? rootForm(root) : null, section('默认保护',
+  return add(el('div'), rootForm(), root ? rootForm(root, capability) : null, section('默认保护',
     el('p', state.excluded.join('、'), 'muted'), el('p', `操作历史默认保留 ${state.retention} 天；待核实记录继续保留。`, 'muted')),
   section('分类规则', button('新增规则', () => openRule()), table(['规则', '优先级', '状态', '操作'], rules.map((rule) =>
     [rule.name, rule.priority, rule.enabled === false ? '停用' : '启用', toolbar(button('编辑', () => openRule(rule)),
@@ -508,14 +628,16 @@ function schedule() {
 async function render() {
   clearTimeout(poll)
   const id = ++renderId
-  const titles = { overview: '概览', scan: '扫描与分类', duplicates: '重复文件', plan: '整理预览', history: '操作历史', settings: '目录与规则' }
+  const titles = { overview: '概览', scan: '扫描与分类', duplicates: '重复文件', plan: '整理预览',
+    history: '操作历史', settings: '目录与规则', recovery: '异常恢复' }
   for (const option of document.querySelectorAll('nav button')) {
     if (option.dataset.view === state.view) option.setAttribute('aria-current', 'page')
     else option.removeAttribute('aria-current')
   }
   panel.setAttribute('aria-busy', 'true')
   try {
-    const body = state.view === 'settings' ? await settingsView() : state.view === 'history' ? await history() :
+    const body = state.view === 'recovery' ? await recoveryView() : state.view === 'settings' ? await settingsView()
+      : state.view === 'history' ? await history() :
       !state.root || state.view === 'overview' ? await overview() :
       state.view === 'scan' ? await scans() : state.view === 'duplicates' ? await scans(true) : await planView()
     if (id === renderId) panel.replaceChildren(el('h2', titles[state.view]), body)
@@ -532,7 +654,21 @@ rootPicker.addEventListener('change', () => {
   state.scan = state.plan = state.batch = state.fileDuplicates = state.search = null
   page(0).catch(showError)
 })
-refreshRoots().then(render).catch((error) => {
+async function initialize() {
+  state.database = await api('database')
+  if (state.database.degraded) {
+    for (const option of document.querySelectorAll('nav button')) option.hidden = option.dataset.view !== 'recovery'
+    rootPicker.disabled = true
+    document.querySelector('#mode').textContent = '数据库只读诊断'
+    await view('recovery')
+  } else {
+    await refreshRoots()
+    await render()
+  }
+}
+
+initialize().catch((error) => {
   panel.replaceChildren(el('h2', '无法打开文件管家'), el('p', error.message))
   panel.setAttribute('aria-busy', 'false')
+  showError(error)
 })

@@ -1,16 +1,16 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { closeSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
-import { canMove, sameAfterMove } from './guard.js'
+import { sameAfterMove } from './guard.js'
 import type { Guard } from './guard.js'
 import { editPlan, sealPlan, targetCollision } from './plans.js'
 import type { PlanEdit } from './plans.js'
+import { overlaps, pathKey } from './store.js'
 import type { Store } from './store.js'
 import { ButlerError, errorCode } from './types.js'
 import type { Batch, JournalEntry, Log, Operation, Plan, Root } from './types.js'
 
-const canonical = (value: string) => value.normalize('NFC').toLowerCase()
 const digestToken = (token: string) => createHash('sha256').update(token).digest('hex')
 
 export class Operations {
@@ -36,10 +36,16 @@ export class Operations {
 
   writable(rootId: string) {
     const root = this.store.root(rootId)
-    if (!root) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
+    if (!root || root.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
     if (!root.allowWrite) throw new ButlerError('SFB_READ_ONLY_ROOT', '请在目录设置中启用整理写入。')
-    if (!canMove()) throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '当前平台只允许分析与预览。')
     return root
+  }
+
+  #writableCapability(root: Root) {
+    const capacity = this.guard.capability(root)
+    if (!capacity.canExecute) {
+      throw new ButlerError(capacity.code ?? 'SFB_PERMISSION_DENIED', '当前目录无法安全执行。请在目录设置中查看检测结果。', true)
+    }
   }
 
   #plan(id: string, expected: string) {
@@ -77,7 +83,7 @@ export class Operations {
     if (!ownerId) throw new ButlerError('SFB_APPROVAL_REQUIRED', '需要可信用户确认。')
     return this.store.transaction(() => {
       const plan = this.#plan(planId, expectedDigest)
-      this.writable(plan.rootId)
+      this.#writableCapability(this.writable(plan.rootId))
       if (!plan.operationCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
       if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
       const token = randomBytes(32).toString('base64url')
@@ -118,6 +124,7 @@ export class Operations {
         if (approval.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
         const plan = this.#plan(planId, expectedDigest)
         const root = this.writable(plan.rootId)
+        this.#writableCapability(root)
         if (root.id !== approval.rootId) throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
         if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
         const selected = plan.operations.filter((operation) => operation.selected && operation.type !== 'SKIP' && operation.target)
@@ -176,7 +183,7 @@ export class Operations {
   async #run(batch: Batch, lock: number) {
     try {
       const entries = this.store.journal(batch.id)
-      const blocked = this.store.unresolvedPaths(batch.rootId)
+      const blocked = this.store.unresolvedPaths()
       for (const entry of entries) {
         if (entry.state !== 'pending') continue
         await setImmediate()
@@ -184,7 +191,10 @@ export class Operations {
         const prepared: JournalEntry = { ...entry, state: 'prepared', startedAt: Date.now() }
         // The intent is committed before touching disk. The next transaction
         // serializes an individual filesystem action with root policy updates.
-        this.store.saveEntry(prepared)
+        this.store.transaction(() => {
+          this.store.saveEntry(prepared)
+          this.store.recordPrivateName(batch.rootPath, entry.operation)
+        })
         this.store.transaction(() => {
           let result: JournalEntry | undefined
           let committed: string | undefined
@@ -194,10 +204,11 @@ export class Operations {
             if (!plan || plan.root_id !== root.id || plan.digest !== batch.planDigest) {
               throw new ButlerError('SFB_PLAN_MISMATCH', '目录或计划已变化。')
             }
-            if (Number(plan.expires_at) <= Date.now()) throw new ButlerError('SFB_PLAN_EXPIRED', '计划已过期。')
             if (this.store.batchCancelled(batch.id)) throw new ButlerError('SFB_CANCELLED', '用户已取消。')
             const target = entry.operation.target!
-            if (blocked.has(canonical(entry.operation.source)) || blocked.has(canonical(target))) {
+            const sourcePath = pathKey(resolve(root.path, entry.operation.source))
+            const targetPath = pathKey(resolve(root.path, target))
+            if ([...blocked].some((path) => overlaps(path, sourcePath) || overlaps(path, targetPath))) {
               throw new ButlerError('SFB_RECOVERY_REQUIRED', '此路径已有待核实记录。')
             }
             this.#validateUndo(batch, entry.operation)
@@ -206,13 +217,13 @@ export class Operations {
             const code = errorCode(error)
             const state = code === 'SFB_NEEDS_RECOVERY' ? 'needs_recovery' :
               ['SFB_TARGET_EXISTS', 'SFB_FILE_CHANGED', 'SFB_CANCELLED', 'SFB_UNDO_CONFLICT',
-                'SFB_RECOVERY_REQUIRED', 'SFB_PLAN_EXPIRED'].includes(code) ? 'skipped' : 'failed'
+                'SFB_RECOVERY_REQUIRED'].includes(code) ? 'skipped' : 'failed'
             result = { ...prepared, state, code, finishedAt: Date.now() }
           }
           result ??= this.#result(batch, prepared, committed!)
           if (result.state === 'needs_recovery') {
-            blocked.add(canonical(entry.operation.source))
-            blocked.add(canonical(entry.operation.target!))
+            blocked.add(pathKey(resolve(batch.rootPath, entry.operation.source)))
+            blocked.add(pathKey(resolve(batch.rootPath, entry.operation.target!)))
           }
           this.store.saveEntry(result)
           this.#increment(batch, result)
@@ -249,6 +260,7 @@ export class Operations {
         this.#increment(batch, entry)
       }
       batch.finishedAt = Date.now()
+      if (interrupted === 'SFB_INTERRUPTED') batch.interrupted = true
       batch.status = interrupted === 'SFB_CANCELLED' ? 'cancelled' :
         batch.recoveryCount || batch.failedCount || selectedSkipped || interrupted
           ? (batch.successCount ? 'partial' : 'failed') : 'completed'
@@ -265,7 +277,7 @@ export class Operations {
       ...entry, state: 'needs_recovery', code: 'SFB_NEEDS_RECOVERY', finishedAt: Date.now(),
     }
     const root = this.store.root(batch.rootId)
-    if (!root || !entry.operation.target) return unresolved
+    if (!root || root.needsReauthorization || !entry.operation.target) return unresolved
     const probe = (path: string) => {
       try {
         return this.guard.status(root, path)
@@ -304,17 +316,70 @@ export class Operations {
     const lock = this.guard.lock(this.#lockPath)
     if (lock === undefined) throw new ButlerError('SFB_BUSY', '请等待正在执行的批次。', true)
     try {
+      this.#recoverInterrupted()
       const batch = this.batch(id)
       this.store.transaction(() => {
         for (const entry of this.store.journal(id)) {
           if (entry.state === 'needs_recovery') this.store.saveEntry(this.#inspectRecovery(batch, entry))
         }
       })
-      this.#finish(batch)
+      this.#finish(batch, batch.interrupted ? 'SFB_INTERRUPTED' : undefined)
       return this.batch(id)
     } finally {
       closeSync(lock)
     }
+  }
+
+  inspect(id: string, offset: number, limit: number) {
+    const batch = this.batch(id)
+    const root = this.store.root(batch.rootId)
+    const state = (path: string | null, expected?: string) => {
+      if (!path) return 'not_applicable'
+      if (!root || root.needsReauthorization) return 'unavailable'
+      try {
+        const actual = this.guard.status(root, path)
+        return expected && sameAfterMove(expected, actual) ? 'matches' : 'differs'
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable'
+      }
+    }
+    const entries = this.store.journal(id, offset, limit).map(({ operation, committedFingerprint, ...entry }) => {
+      const { fingerprint, ...visible } = operation
+      return {
+        ...entry, operation: visible, sourceState: state(operation.source, fingerprint),
+        targetState: state(operation.target, committedFingerprint ?? fingerprint),
+      }
+    })
+    const canRetry = !!root && !root.needsReauthorization && !!batch.finishedAt && this.store.journal(id).some((row) =>
+      row.state === 'skipped' && row.code === 'SFB_INTERRUPTED' && row.operation.selected && row.operation.target)
+    return { ...batch, entries, canRetry }
+  }
+
+  retryPreview(id: string) {
+    const batch = this.batch(id)
+    const root = this.store.root(batch.rootId)
+    if (!root || root.needsReauthorization || !batch.finishedAt) {
+      throw new ButlerError('SFB_RECOVERY_REQUIRED', '需先结束批次并授权原目录。')
+    }
+    const changes = this.store.journal(id).filter(({ state, code, operation }) =>
+      state === 'skipped' && code === 'SFB_INTERRUPTED' && operation.selected && operation.target)
+    if (!changes.length) throw new ButlerError('SFB_PLAN_EMPTY', '没有确认未执行的操作可供重新预览。')
+    const operations = changes.map(({ operation }) => ({ ...operation, id: randomUUID() }))
+    const createdAt = Date.now()
+    const plan = editPlan(this.guard, root, sealPlan({
+      id: randomUUID(), rootId: root.id, scanId: batch.scanId, ruleVersion: batch.ruleVersion,
+      createdAt, expiresAt: createdAt + this.ttlSeconds * 1000, operations,
+      warnings: ['此预览仅包含原批次中已确认未执行的操作。'],
+      operationCount: operations.length, totalBytes: operations.reduce((sum, operation) => sum + operation.size, 0),
+      ...(batch.reversesBatchId && { undoBatchId: batch.reversesBatchId }),
+    }), [])
+    this.store.transaction(() => {
+      if (this.store.root(root.id)?.revision !== root.revision || !this.store.root(root.id)) {
+        throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录授权已变化。')
+      }
+      this.store.addPlan(plan)
+    })
+    return plan
   }
 
   undoPreview(batchId: string) {
@@ -323,7 +388,7 @@ export class Operations {
       throw new ButlerError('SFB_UNDO_CONFLICT', '仅可撤销已结束的整理批次。')
     }
     const root = this.store.root(batch.rootId)
-    if (!root) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '原授权已撤销。')
+    if (!root || root.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '请先确认原目录授权。')
     const operations = this.store.journal(batchId).filter((row) => row.committedFingerprint && row.operation.target)
       .reverse().map((row): Operation => {
         const source = row.operation.target!

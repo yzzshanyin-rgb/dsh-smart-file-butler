@@ -22,6 +22,7 @@
         <button data-view="duplicates">重复文件</button>
         <button data-view="plan">整理预览</button>
         <button data-view="history">操作历史</button>
+        <button data-view="recovery">异常恢复</button>
         <button data-view="settings">目录与规则</button>
       </nav>
       <section id="mode" class="muted"></section>
@@ -29,5 +30,6 @@
     <main id="panel" aria-busy="true" tabindex="-1"></main>
   </div>
   <output id="notice" aria-live="polite"></output>
+  <section id="problem" role="alert" hidden></section>
 </body>
 </html>
