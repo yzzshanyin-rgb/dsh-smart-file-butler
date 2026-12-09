@@ -2,11 +2,11 @@ import { accessSync, constants, closeSync, fstatSync, openSync, read, readSync, 
 import type { BigIntStats } from 'node:fs'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { readMetadata } from './metadata.js'
 import { ButlerError, errorCode } from './types.js'
 import type { FileRecord, Operation, Root } from './types.js'
@@ -36,6 +36,17 @@ const require = createRequire(import.meta.url)
 const readChunk = promisify(read)
 const HOME = realpathSync(homedir())
 const helper = fileURLToPath(new URL(`./native/move-${process.platform}-${process.arch}`, import.meta.url))
+const helperFailure = new Map<number, [string, string]>([
+  [1, ['SFB_FILE_CHANGED', '执行前文件或目录发生了变化。']],
+  [2, ['SFB_TARGET_EXISTS', '目标已存在，文件已保留在原处。']],
+  [3, ['SFB_PERMISSION_DENIED', '系统拒绝此次操作。']],
+  [4, ['SFB_PLATFORM_UNSUPPORTED', '文件系统缺少安全移动能力。']],
+  [5, ['SFB_CROSS_VOLUME_UNSUPPORTED', '禁止跨卷移动。']],
+  [6, ['SFB_NEEDS_RECOVERY', '移动结果待核实，请打开异常恢复。']],
+  [7, ['SFB_SANDBOX_UNAVAILABLE', '当前 macOS 宿主禁止启用写入沙箱，仅可扫描和预览。']],
+  [8, ['SFB_SANDBOX_SETUP_FAILED', '写入沙箱配置或自检失败，仅可扫描和预览。']],
+  [9, ['SFB_INVALID_TARGET', '目标路径超出安全移动所支持的长度或层级。']],
+])
 
 export function canMove() {
   if (process.platform !== 'darwin') return false
@@ -127,7 +138,11 @@ export class Guard {
 
   authorize(path: string) {
     if (!isAbsolute(path)) throw new ButlerError('SFB_PATH_ESCAPE', '请输入目录的绝对路径。')
-    const canonicalPath = realpathSync(path)
+    let canonicalPath: string
+    try { canonicalPath = realpathSync(path) } catch (error) {
+      const code = errorCode(error)
+      throw new ButlerError(code, code === 'SFB_SOURCE_NOT_FOUND' ? '找不到所选目录。' : '无法访问所选目录。', true)
+    }
     if (canonicalPath === '/' || canonicalPath === HOME ||
         this.#protected(canonicalPath) ||
         within(canonicalPath.normalize('NFC').toLowerCase(), HOME.normalize('NFC').toLowerCase()) ||
@@ -142,12 +157,34 @@ export class Guard {
     }
   }
 
-  #verifyDescriptor(fd: number, expected: string) {
+  #verifyDescriptor(fd: number, expected: string, fileRoot?: Root) {
     const actual = this.#native.descriptorPath(fd)
     if (actual !== expected) {
       // macOS may report a canonically equivalent spelling for the same filename.
       if (process.platform === 'darwin' && actual.normalize('NFC') === expected.normalize('NFC')) return
+      if (fileRoot && process.platform === 'darwin' && this.#verifyHardLink(fileRoot, fd, actual, expected)) return
       throw new ButlerError('SFB_PATH_ESCAPE', '目录或文件的位置发生变化，请重新扫描。')
+    }
+  }
+
+  #verifyHardLink(root: Root, fd: number, actual: string, expected: string) {
+    // APFS may report another spelling of a hard link. Require the alias to
+    // also be authorized and re-open the requested name via its pinned parent.
+    const stat = fstatSync(fd, { bigint: true })
+    if (stat.nlink < 2n || !within(root.path, actual) || this.excluded(root, relative(root.path, actual), true)) return false
+    const parentPath = dirname(expected)
+    const parent = this.open(root, relative(root.path, parentPath), true)
+    try {
+      const current = this.#native.openChild(parent, basename(expected), false)
+      try {
+        this.#verifyDescriptor(parent, parentPath)
+        return identity(stat) === identity(fstatSync(current, { bigint: true })) &&
+          this.#native.mountId(current) === this.#native.mountId(parent)
+      } finally {
+        closeSync(current)
+      }
+    } finally {
+      closeSync(parent)
     }
   }
 
@@ -181,11 +218,12 @@ export class Guard {
       const mount = this.#native.mountId(fd)
       let expected = root.path
       for (const [index, name] of components.entries()) {
-        const child = this.#native.openChild(fd, name, directory || index < components.length - 1)
+        const isDirectory = directory || index < components.length - 1
+        const child = this.#native.openChild(fd, name, isDirectory)
         closeSync(fd)
         fd = child
         expected = join(expected, name)
-        this.#verifyDescriptor(fd, expected)
+        this.#verifyDescriptor(fd, expected, isDirectory ? undefined : root)
         if (this.#native.mountId(fd) !== mount) {
           throw new ButlerError('SFB_CROSS_VOLUME_UNSUPPORTED', '跳过挂载于授权目录内的其他文件系统。')
         }
@@ -218,7 +256,7 @@ export class Guard {
       const stat = fstatSync(fd, { bigint: true })
       const header = Buffer.alloc(32)
       const size = directory ? 0 : readSync(fd, header, 0, header.length, 0)
-      this.#verifyDescriptor(fd, join(root.path, path))
+      this.#verifyDescriptor(fd, join(root.path, path), directory ? undefined : root)
       if (!directory && fingerprint(stat) !== fingerprint(fstatSync(fd, { bigint: true }))) {
         throw new ButlerError('SFB_FILE_CHANGED', '读取期间文件发生变化。', true)
       }
@@ -276,9 +314,9 @@ export class Guard {
           result.sandbox = sandbox === '1'
           result.filesystemWritable = writable === '1'
         }
-        if (probe.status === 1) return { ...result, code: 'SFB_FILE_CHANGED' }
-        if (probe.status === 3) return { ...result, code: 'SFB_PERMISSION_DENIED' }
-        if (probe.status !== 0 || !fields) return { ...result, code: 'SFB_PLATFORM_UNSUPPORTED' }
+        if (probe.status !== 0 || !fields || !result.sandbox) {
+          return { ...result, code: helperFailure.get(probe.status ?? -1)?.[0] ?? 'SFB_SANDBOX_SETUP_FAILED' }
+        }
         return root.allowWrite ? { ...result, canExecute: true } : { ...result, code: 'SFB_READ_ONLY_ROOT' }
       } finally {
         closeSync(fd)
@@ -288,7 +326,7 @@ export class Guard {
     }
   }
 
-  move(root: Root, operation: Operation, lock: number) {
+  async move(root: Root, operation: Operation, lock: number) {
     if (!root.allowWrite) throw new ButlerError('SFB_READ_ONLY_ROOT', '此目录为只读授权。')
     if (!canMove()) throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '当前平台只允许分析与预览。')
     const { source, target } = operation
@@ -305,23 +343,29 @@ export class Guard {
         if (before !== operation.fingerprint) {
           throw new ButlerError('SFB_FILE_CHANGED', '原文件已变化，请重新扫描。', true)
         }
-        const result = spawnSync(helper, [root.path, source, target, before], {
-          stdio: ['ignore', 'ignore', 'ignore', rootFd, sourceFd, lock], timeout: 30_000,
+        const status = await new Promise<number | null>((done) => {
+          const child = spawn(helper, [root.path, source, target, before], {
+            stdio: ['ignore', 'ignore', 'ignore', rootFd, sourceFd, lock],
+          })
+          const kill = setTimeout(() => child.kill('SIGKILL'), 30_000)
+          // `close` also follows a spawn error. Keep the lock and descriptors
+          // alive until the process has stopped, even if it missed its timeout.
+          child.on('error', () => {})
+          child.once('close', (code) => {
+            clearTimeout(kill)
+            done(code)
+          })
         })
-        switch (result.status) {
-          case 0:
-            try {
-              const after = this.status(root, target)
-              if (sameAfterMove(before, after)) return after
-            } catch {
-              // A successful syscall without a verified final state is unresolved.
-            }
-            break
-          case 1: throw new ButlerError('SFB_FILE_CHANGED', '执行前文件或目录发生了变化。', true)
-          case 2: throw new ButlerError('SFB_TARGET_EXISTS', '目标已存在，文件已保留在原处。')
-          case 3: throw new ButlerError('SFB_PERMISSION_DENIED', '系统拒绝此次移动。')
-          case 4: throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '系统或文件系统缺少安全移动能力。')
-          case 5: throw new ButlerError('SFB_CROSS_VOLUME_UNSUPPORTED', '禁止跨卷移动。')
+        if (status === 0) {
+          try {
+            const after = this.status(root, target)
+            if (sameAfterMove(before, after)) return after
+          } catch {
+            // A successful syscall without a verified final state is unresolved.
+          }
+        } else {
+          const failure = helperFailure.get(status ?? -1)
+          if (failure) throw new ButlerError(...failure)
         }
         throw new ButlerError('SFB_NEEDS_RECOVERY', '无法核实移动结果，请查阅操作记录。')
       } finally {
@@ -351,12 +395,12 @@ export class Guard {
         read: (offset, requested) => {
           if (offset < 0 || !Number.isSafeInteger(offset) || offset >= size || requested <= 0) return Buffer.alloc(0)
           const length = Math.min(requested, size - offset, 1024 * 1024)
-          this.#verifyDescriptor(fd, join(root.path, file.relativePath))
+          this.#verifyDescriptor(fd, join(root.path, file.relativePath), root)
           const buffer = Buffer.alloc(length)
           return buffer.subarray(0, readSync(fd, buffer, 0, length, offset))
         },
       }, excerpt)
-      this.#verifyDescriptor(fd, join(root.path, file.relativePath))
+      this.#verifyDescriptor(fd, join(root.path, file.relativePath), root)
       if (fingerprint(fstatSync(fd, { bigint: true })) !== file.fingerprint) {
         throw new ButlerError('SFB_FILE_CHANGED', '读取元数据期间文件发生变化。', true)
       }
@@ -394,7 +438,7 @@ export class Guard {
       while (remaining > 0n) {
         signal?.throwIfAborted()
         check()
-        this.#verifyDescriptor(fd, join(root.path, file.relativePath))
+        this.#verifyDescriptor(fd, join(root.path, file.relativePath), root)
         const length = remaining < capacity ? Number(remaining) : buffer.length
         const { bytesRead } = await readChunk(fd, buffer, 0, length, null)
         if (!bytesRead) throw new ButlerError('SFB_FILE_CHANGED', '哈希计算期间文件被截断。', true)
@@ -402,7 +446,7 @@ export class Guard {
         digest.update(buffer.subarray(0, bytesRead))
       }
       signal?.throwIfAborted()
-      this.#verifyDescriptor(fd, join(root.path, file.relativePath))
+      this.#verifyDescriptor(fd, join(root.path, file.relativePath), root)
       if (fingerprint(fstatSync(fd, { bigint: true })) !== file.fingerprint) {
         throw new ButlerError('SFB_FILE_CHANGED', '哈希计算期间文件发生变化。', true)
       }

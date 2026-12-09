@@ -93,6 +93,15 @@ export async function verifyBrowser(port, serverLog, input, diagnostics = false)
     await page.getByRole('button', { name: '生成撤销预览' }).waitFor()
     assert.equal(await readFile(join(input, '整理/a.txt'), 'utf8'), 'test only')
     assert.equal(await readFile(join(input, '文档/b.txt'), 'utf8'), 'test only')
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 5000 }),
+      page.getByRole('button', { name: '导出 JSON 报告' }).click(),
+    ])
+    const exportResult = JSON.parse(await readFile(await download.path(), 'utf8'))
+    assert.equal(exportResult.successCount, 2)
+    assert.equal(exportResult.entries.length, 2)
+    const reused = await page.request.get(download.url(), { headers: { 'Sec-Fetch-Site': 'same-origin' } })
+    assert.equal(reused.status(), 403)
     await page.getByRole('button', { name: '生成撤销预览' }).click()
     await page.getByRole('heading', { name: '撤销预览' }).waitFor()
     await confirmAction('确认撤销')

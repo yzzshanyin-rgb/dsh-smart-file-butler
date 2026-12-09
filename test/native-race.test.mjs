@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { canMove, fingerprint } from '../dist/guard.js'
 import { resolvedPath } from './fixture.mjs'
 
-const options = { skip: !process.env.SFB_TEST_WRITES || !canMove(), timeout: 10_000 }
+const options = { skip: process.env.SFB_TEST_WRITES !== '1' || !canMove(), timeout: 10_000 }
 
 async function runRace(t, operation, sourceMarker, destination, concurrentChange) {
   const work = await mkdtemp(join(resolvedPath, '.sfb-test-race-'))
@@ -74,4 +74,11 @@ test('父目录已经打开但被移出后，系统沙箱阻止在授权根外�
   assert.notEqual(status, 0)
   await assert.rejects(readFile(join(outside, 'renamed/new')), { code: 'ENOENT' })
   assert.equal(await readFile(join(root, 'source.txt'), 'utf8'), 'original')
+})
+
+test('后置复核失败返回独立的待核实退出码', options, async (t) => {
+  const { status, root } = await runRace(t, 'uncertain result', 'const int committed = openat', 'target/source.txt', (root) =>
+    rename(join(root, 'target/source.txt'), join(root, 'target/review.txt')))
+  assert.equal(status, 6)
+  assert.equal(await readFile(join(root, 'target/review.txt'), 'utf8'), 'original')
 })

@@ -53,7 +53,11 @@ class Targets {
   private children(path: string) {
     const saved = this.#cache.get(path)
     if (saved) return saved
-    const entries = this.guard.list(this.root, path, 100_000)
+    let entries
+    try { entries = this.guard.list(this.root, path, 100_000) } catch (error) {
+      if (error instanceof ButlerError || errorCode(error) !== 'SFB_INTERNAL_ERROR') throw error
+      throw new ButlerError('SFB_TARGET_UNVERIFIED', '未能完整读取目标目录，暂无法确认冲突。', true)
+    }
     if (entries.truncated) {
       throw new ButlerError('SFB_TARGET_UNVERIFIED', '目标目录过大，暂无法确认冲突。')
     }

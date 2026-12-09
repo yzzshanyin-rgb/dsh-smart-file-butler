@@ -15,6 +15,9 @@ extensions('文档', 'application/msword', 'doc')
 extensions('文档', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx')
 extensions('文档', 'text/plain', 'txt rtf')
 extensions('文档', 'text/markdown', 'md markdown')
+extensions('文档', 'message/rfc822', 'eml')
+extensions('文档', 'text/calendar', 'ics')
+extensions('文档', 'application/epub+zip', 'epub')
 extensions('表格', 'application/vnd.ms-excel', 'xls')
 extensions('表格', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx')
 extensions('表格', 'text/csv', 'csv tsv')
@@ -26,7 +29,8 @@ extensions('图片', 'image/png', 'png')
 extensions('图片', 'image/gif', 'gif')
 extensions('图片', 'image/tiff', 'tif tiff')
 extensions('图片', 'image/webp', 'webp')
-extensions('图片', 'image/heic', 'heic heif')
+extensions('图片', 'image/heic', 'heic')
+extensions('图片', 'image/heif', 'heif')
 extensions('视频', 'video/mp4', 'mp4')
 extensions('视频', 'video/quicktime', 'mov')
 extensions('视频', 'video/x-matroska', 'mkv')
@@ -58,7 +62,7 @@ const signatures: Array<[Buffer, Format]> = [
   [Buffer.from('fLaC'), ['音频', 'audio/flac']],
 ]
 const zipSignatures = ['504b0304', '504b0506', '504b0708']
-const zipContainers = new Set(['docx', 'xlsx', 'pptx', 'key', 'keynote'])
+const zipContainers = new Set(['docx', 'xlsx', 'pptx', 'key', 'keynote', 'epub'])
 
 export function classify(name: string, header: Buffer): Classification {
   const extension = extname(name).slice(1).toLowerCase()

@@ -1,13 +1,14 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { pipeline } from 'node:stream/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { Butler, privacy } from './butler.js'
 import { canMove, excludedNames } from './guard.js'
 import type { PlanEdit } from './plans.js'
 import { checkBackup, listBackups, restoreBackup, stateFailure } from './state.js'
 import { ButlerError, errorCode } from './types.js'
-import type { Plan, PrivacyLevel, Root } from './types.js'
+import type { Batch, Plan, PrivacyLevel, Root } from './types.js'
 
 export const webPath = '/smart-file-butler'
 
@@ -36,6 +37,7 @@ interface Session {
   id: string
   nonce: string
   expiresAt: number
+  report?: { ticket: string; batchId: string; expiresAt: number }
 }
 
 const uiDirectory = new URL('./ui/', import.meta.url)
@@ -64,6 +66,10 @@ const errorAdvice: Record<string, [string, string]> = {
   SFB_AI_UNAVAILABLE: ['privacy', '检查 AI 服务地址、模型及密钥，或继续使用离线规则。'],
   SFB_PLATFORM_UNSUPPORTED: ['permission', '在目录与规则中查看系统、沙箱和文件系统检测结果。'],
   SFB_CROSS_VOLUME_UNSUPPORTED: ['permission', '选择同一授权卷内的源和目标。'],
+  SFB_SANDBOX_UNAVAILABLE: ['permission', '当前 macOS 宿主环境不允许启用写入沙箱。扫描和预览仍可用。'],
+  SFB_SANDBOX_SETUP_FAILED: ['permission', '写入沙箱自检失败。请检查插件版本或联系维护者。'],
+  SFB_INVALID_TARGET: ['preview', '缩短目标路径或减少目录层级后再生成预览。'],
+  SFB_NEEDS_RECOVERY: ['recovery', '在异常恢复中核实此次写入的源和目标。'],
 }
 
 function send(res: ServerResponse, status: number, type: string, data: string | Buffer) {
@@ -175,7 +181,7 @@ function preview(plan: Plan, offset: number, limit: number) {
   }
 }
 
-async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Session) {
+async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Session, signal: AbortSignal) {
   const action = string(args.action, 32)
   const offset = integer(args.offset, 0, 100_000)
   const limit = integer(args.limit, 25, 100)
@@ -208,7 +214,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'scan-status': return butler.status(uid(args.scanId), false, offset, limit)
     case 'classify': return butler.classifications(uid(args.scanId), offset, limit, false,
       args.mode === 'content' ? 'content' : 'rules')
-    case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel)
+    case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel, signal)
     case 'duplicates': {
       return butler.duplicates(uid(args.scanId), integer(args.minSize, 0, Number.MAX_SAFE_INTEGER), limit)
     }
@@ -238,7 +244,12 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'execute': return butler.operations.start(uid(args.planId), string(args.digest, 64), string(args.token, 80), owner.id)
     case 'history': return butler.history(offset, limit, args.rootId === undefined ? undefined : uid(args.rootId))
     case 'batch': return butler.batch(uid(args.batchId), offset, limit)
-    case 'report': return butler.batch(uid(args.batchId), 0, 100_000)
+    case 'report': {
+      const batch = butler.operations.batch(uid(args.batchId))
+      if (!batch.finishedAt) throw new ButlerError('SFB_BUSY', '批次结束后可以导出报告。', true)
+      owner.report = { ticket: randomBytes(24).toString('base64url'), batchId: batch.id, expiresAt: Date.now() + 60_000 }
+      return { url: `${webPath}/report?ticket=${owner.report.ticket}` }
+    }
     case 'batch-cancel': return { requested: butler.operations.cancel(uid(args.batchId)) }
     case 'reconcile': return butler.operations.reconcile(uid(args.batchId))
     case 'recovery': return butler.recovery(offset, limit)
@@ -255,10 +266,35 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
   }
 }
 
+async function* reportJson(service: Butler, batch: Batch) {
+  yield JSON.stringify(batch).slice(0, -1) + ',"entries":['
+  let separator = ''
+  for (const page of service.reportEntries(batch.id)) {
+    yield separator + page.map((entry) => JSON.stringify(entry)).join(',')
+    separator = ','
+  }
+  yield ']}\n'
+}
+
 export function registerWeb(ctx: Context, service: Butler | { path: string; error: ButlerError }) {
   ctx.inject(['webServer', 'connection'], (scope) => {
     const { webServer: server, connection } = scope as Context & { webServer: WebServer; connection: Connection }
     const sessions = new Map<string, Session>()
+    const pruneSessions = () => {
+      const now = Date.now()
+      for (const [key, session] of sessions) {
+        if (session.expiresAt <= now) sessions.delete(key)
+        else if (session.report && session.report.expiresAt <= now) delete session.report
+      }
+    }
+    const touchSession = (browser: string, session: Session) => {
+      sessions.delete(browser)
+      sessions.set(browser, session)
+    }
+    scope.effect(() => {
+      const timer = setInterval(pruneSessions, 300_000).unref()
+      return () => { clearInterval(timer); sessions.clear() }
+    })
     const register = (path: string, handler: (req: IncomingMessage, res: ServerResponse, browser: string) => void | Promise<void>) =>
       scope.effect(() => server.register({
         kind: 'exact', path,
@@ -298,9 +334,9 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const existing = sessions.get(browser)
       const session = existing && existing.expiresAt > Date.now() ? existing :
         { id: randomUUID(), nonce: randomBytes(32).toString('base64url'), expiresAt: Date.now() + 8 * 3_600_000 }
-      for (const [key, state] of sessions) if (state.expiresAt <= Date.now()) sessions.delete(key)
+      pruneSessions()
       if (sessions.size >= 128 && !sessions.has(browser)) sessions.delete(sessions.keys().next().value!)
-      sessions.set(browser, session)
+      touchSession(browser, session)
       send(res, 200, 'text/html; charset=utf-8', html.replace('SFB_BROWSER_NONCE', session.nonce))
     })
     for (const [name, type] of [['app.js', 'text/javascript'], ['style.css', 'text/css'], ['entry.css', 'text/css']] as const) {
@@ -318,9 +354,35 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
         json(res, 403, { error: { code: 'SFB_FORBIDDEN', message: '浏览器会话无效，请刷新文件管家页面。' } })
         return
       }
-      const args = await body(req)
-      const data = service instanceof Butler ? await dispatch(service, args, session) : dispatchDiagnostics(service, args)
-      json(res, 200, { data })
+      touchSession(browser, session)
+      const controller = new AbortController()
+      const disconnect = () => {
+        if (!res.writableEnded) controller.abort(new ButlerError('SFB_CANCELLED', '浏览器已取消请求。'))
+      }
+      res.once('close', disconnect)
+      try {
+        const args = await body(req)
+        const data = service instanceof Butler ? await dispatch(service, args, session, controller.signal) : dispatchDiagnostics(service, args)
+        if (!res.destroyed) json(res, 200, { data })
+      } finally {
+        res.off('close', disconnect)
+      }
+    })
+    if (service instanceof Butler) register(`${webPath}/report`, async (req, res, browser) => {
+      if (req.method !== 'GET') return send(res, 405, 'text/plain', '')
+      const session = sessions.get(browser)
+      const grant = session?.report
+      const ticket = new URL(req.url ?? '', server.getOrigin()).searchParams.get('ticket')
+      if (!session || session.expiresAt <= Date.now() || !grant || grant.expiresAt <= Date.now() ||
+          req.headers['sec-fetch-site'] !== 'same-origin' || ticket !== grant.ticket) {
+        return json(res, 403, { error: { code: 'SFB_FORBIDDEN', message: '报告链接已失效，请重新导出。' } })
+      }
+      delete session.report
+      touchSession(browser, session)
+      const batch = service.operations.batch(grant.batchId)
+      res.writeHead(200, { ...defaultHeaders, 'content-type': 'application/json; charset=utf-8',
+        'content-disposition': `attachment; filename="smart-file-${batch.id}.json"` })
+      await pipeline(reportJson(service, batch), res)
     })
   })
 }

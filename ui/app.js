@@ -28,12 +28,13 @@ function notify(message) {
   notice.timer = setTimeout(() => { notice.textContent = '' }, 6500)
 }
 
-async function api(action, args = {}) {
+async function api(action, args = {}, signal) {
   const response = await fetch('/smart-file-butler/api', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-SFB-Nonce': nonce },
     body: JSON.stringify({ action, ...args }),
     credentials: 'same-origin',
+    signal,
   })
   const content = await response.json().catch(() => ({}))
   if (!response.ok) {
@@ -318,11 +319,32 @@ async function planView() {
     target.addEventListener('input', change)
     edits.push({ item, check: check.control, change })
     const level = state.roots.find((root) => root.id === plan.rootId)?.aiPrivacy ?? 0
+    let activeAI
+    const progress = el('span', '', 'muted')
+    progress.setAttribute('role', 'status')
+    const cancelAI = button('取消 AI 建议', () => activeAI?.abort())
+    cancelAI.hidden = true
     const ai = state.ai && level > 0 && !plan.undoBatchId && button('AI 建议', async () => {
       const fields = ['类型、大小和修改时间', '类型、大小、修改时间及获许可的文件名和相对路径',
         '类型、大小、修改时间及标题或至多 800 个字符的内容片段'][level - 1]
       if (!confirm(`将此文件的${fields}发送至 ${state.ai.host}（${state.ai.model}）？\n已发送的数据无法由插件撤回。`)) return
-      const suggestion = await api('ai', { scanId: plan.scanId, fileId: item.fileId, level })
+      activeAI = new AbortController()
+      progress.textContent = `等待 ${state.ai.host} 返回建议（L${level}）…`
+      cancelAI.hidden = false
+      let suggestion
+      try {
+        suggestion = await api('ai', { scanId: plan.scanId, fileId: item.fileId, level }, activeAI.signal)
+      } catch (error) {
+        if (activeAI.signal.aborted) {
+          notify('已取消 AI 请求。已发送的数据无法撤回。')
+          return
+        }
+        throw error
+      } finally {
+        activeAI = undefined
+        progress.textContent = ''
+        cancelAI.hidden = true
+      }
       if (suggestion.source !== 'ai') { notify('已使用离线规则建议。'); return }
       const current = target.value || item.source
       const slash = current.lastIndexOf('/')
@@ -335,7 +357,7 @@ async function planView() {
       change()
       notify('建议已填入，请核对并保存本页。')
     })
-    return [check.control, item.source, add(el('div'), target, ai),
+    return [check.control, item.source, add(el('div'), target, ai, ai && progress, ai && cancelAI),
       pretty(item.type), item.conflict ? `${item.reason} · ${item.conflict}` : item.reason]
   })
   const save = async () => {
@@ -418,13 +440,10 @@ async function history(recovering = false) {
       }) : null,
       button('导出 JSON 报告', async () => {
         const report = await api('report', { batchId: batch.id })
-        const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }))
         const link = el('a')
-        link.href = url
-        link.download = `smart-file-${batch.id}.json`
+        link.href = report.url
         link.click()
-        setTimeout(() => URL.revokeObjectURL(url), 1000)
-      }),
+      }, '', !batch.finishedAt),
       batch.finishedAt && batch.kind === 'organize' ? button('生成撤销预览', async () => {
         const root = state.roots.find((item) => item.id === batch.rootId)
         if (!root) throw new Error('原目录的授权已撤销。')
@@ -483,6 +502,8 @@ function capabilityMessage(capability) {
   if (volume?.readOnly) return '此卷为只读，可扫描及生成预览。'
   if (volume && !volume.local) return '网络卷仅支持扫描及生成预览。'
   if (volume?.caseSensitive) return '区分大小写的卷仅支持扫描及生成预览。'
+  if (code === 'SFB_SANDBOX_UNAVAILABLE') return '当前 macOS 宿主不允许启用写入沙箱，仅可扫描及生成预览。'
+  if (code === 'SFB_SANDBOX_SETUP_FAILED') return '写入沙箱未通过自检，仅可扫描及生成预览。'
   if (sandbox === false) return '系统写入沙箱不可用，当前仅支持扫描及生成预览。'
   return '当前系统或文件系统仅支持扫描及生成预览。'
 }

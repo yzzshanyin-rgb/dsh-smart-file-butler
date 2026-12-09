@@ -31,6 +31,8 @@ test('文件签名优先，未知扩展名保持未分类', () => {
   assert.equal(classify('wrong.jpg', Buffer.from('%PDF-1.7')).mimeType, 'application/pdf')
   assert.equal(classify('sheet.xlsx', Buffer.from('504b0304', 'hex')).category, '表格')
   assert.equal(classify('unknown.abc', Buffer.alloc(0)).method, 'unknown')
+  assert.equal(classify('calendar.ics', Buffer.alloc(0)).mimeType, 'text/calendar')
+  assert.equal(classify('ebook.epub', Buffer.from('504b0304', 'hex')).category, '文档')
 })
 
 test('扫描 Unicode 路径、深度、排除目录、隐藏文件和符号链接', async (t) => {
@@ -53,7 +55,7 @@ test('扫描 Unicode 路径、深度、排除目录、隐藏文件和符号链�
     ['.隐私', '素材', '素材/图 片.txt'])
   assert.equal(finished.skipped, 5)
   assert.throws(() => butler.authorize('/'), { code: 'SFB_PATH_ESCAPE' })
-  assert.throws(() => butler.authorize(resolvedPath + '/missing'), { code: 'ENOENT' })
+  assert.throws(() => butler.authorize(resolvedPath + '/missing'), { code: 'SFB_SOURCE_NOT_FOUND' })
 })
 
 test('授权仅在本机可见，显式共享后模型只能取得相对路径', async (t) => {
@@ -69,6 +71,12 @@ test('授权仅在本机可见，显式共享后模型只能取得相对路径',
   assert.equal((await invoke('plan_detail', { planId: '伪造' })).error.code, 'SFB_PLAN_NOT_FOUND')
   const status = await invoke('scan_status', { scanId: result.id })
   assert.equal(status.data.entries[0].relativePath, 'share.txt')
+  for (const invalid of ['abc', NaN, Infinity, 1.2]) {
+    await assert.rejects(invoke('scan_status', { scanId: result.id, offset: invalid, limit: invalid }), { code: 'INVALID_ARGS' })
+  }
+  const unsafe = Number.MAX_SAFE_INTEGER + 1
+  assert.equal((await invoke('scan_status', { scanId: result.id, offset: unsafe, limit: unsafe })).data.entries[0].relativePath, 'share.txt')
+  assert.equal((await invoke('scan_status', { scanId: result.id, limit: -5 })).data.entries.length, 0)
   assert.ok(!JSON.stringify(status).includes(outside))
   assert.ok(!JSON.stringify(status).includes('do not send'))
   assert.ok(!Object.keys(registry).some((name) => /apply|undo$|authorize|revoke/.test(name)))

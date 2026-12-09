@@ -164,10 +164,13 @@ export class Store {
     this.#db.exec('BEGIN IMMEDIATE')
     try {
       const result = work()
+      if (result && typeof result === 'object' && 'then' in result && typeof result.then === 'function') {
+        throw new TypeError('SQLite transactions require synchronous work.')
+      }
       this.#db.exec('COMMIT')
       return result
     } catch (error) {
-      this.#db.exec('ROLLBACK')
+      try { this.#db.exec('ROLLBACK') } catch {}
       throw error
     }
   }
@@ -257,6 +260,19 @@ export class Store {
       .all(batchId, limit, offset).map((row) => decode<JournalEntry>(row.data)!)
   }
 
+  *journalPages(batchId: string) {
+    const query = this.#db.prepare(`
+      SELECT ordinal, data FROM operation_journal WHERE batch_id=? AND ordinal>? ORDER BY ordinal LIMIT 200
+    `)
+    let ordinal = -1
+    for (;;) {
+      const rows = query.all(batchId, ordinal)
+      if (!rows.length) return
+      ordinal = Number(rows.at(-1)!.ordinal)
+      yield rows.map((row) => decode<JournalEntry>(row.data)!)
+    }
+  }
+
   journalEntry(id: string) {
     const row = this.#db.prepare('SELECT data, batch_id FROM operation_journal WHERE id=?').get(id)
     const data = decode<JournalEntry>(row?.data)
@@ -294,8 +310,7 @@ export class Store {
   recordPrivateName(rootPath: string, operation: Operation) {
     if (!operation.target) return
     const identity = operation.fingerprint.split(':', 2).join(':')
-    if (!operation.contentDerived && !this.#db.prepare('SELECT 1 FROM private_names WHERE identity=?').get(identity) &&
-        !this.privateNames(rootPath)(operation.source)) return
+    if (!operation.contentDerived && !this.privateNames(rootPath)(operation.source, identity)) return
     const save = this.#db.prepare(`INSERT INTO private_names VALUES (?, ?)
       ON CONFLICT(path, identity) DO NOTHING`)
     save.run(pathKey(resolve(rootPath, operation.target)), identity)
@@ -304,16 +319,20 @@ export class Store {
   }
 
   privateNames(rootPath: string) {
-    const key = pathKey(rootPath)
-    const rows = this.#db.prepare('SELECT path, identity FROM private_names').all()
-    const identities = new Set(rows.map((row) => row.identity).filter(Boolean))
-    const paths = new Set(rows.map((row) => row.path as string).filter((path) => overlaps(key, path)))
+    const byIdentity = this.#db.prepare('SELECT 1 FROM private_names WHERE identity=? LIMIT 1')
+    const byPath = this.#db.prepare('SELECT 1 FROM private_names WHERE path=? LIMIT 1')
+    const matchedPaths = new Set<string>()
+    const isPrivate = (absolute: string): boolean => {
+      if (absolute === '/') return false
+      if (matchedPaths.has(absolute)) return true
+      const hidden = !!byPath.get(absolute) || isPrivate(dirname(absolute))
+      // Cache only positive matches for this request.
+      // A file may get a privacy record while async callers are working.
+      if (hidden) matchedPaths.add(absolute)
+      return hidden
+    }
     return (path: string, identity?: string) => {
-      if (identity && identities.has(identity)) return true
-      for (let absolute = pathKey(resolve(rootPath, path)); absolute !== '/'; absolute = dirname(absolute)) {
-        if (paths.has(absolute)) return true
-      }
-      return false
+      return (!!identity && !!byIdentity.get(identity)) || isPrivate(pathKey(resolve(rootPath, path)))
     }
   }
 

@@ -46,7 +46,8 @@ function metadata(file: FileRecord) {
 }
 
 function bounded(value: number | undefined, fallback: number, max: number) {
-  return Math.min(Math.max(value ?? fallback, 0), max)
+  const effective = typeof value === 'number' && Number.isSafeInteger(value) ? value : fallback
+  return Math.min(Math.max(effective, 0), max)
 }
 
 function publicOperation(operation: Operation, hide: (path: string, identity?: string) => boolean, undo: boolean) {

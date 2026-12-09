@@ -165,6 +165,10 @@ export class Butler {
     return { ...batch, entries: this.#store.journal(id, offset, limit) }
   }
 
+  reportEntries(id: string) {
+    return this.#store.journalPages(id)
+  }
+
   undoPreview(batchId: string, model = false) {
     const batch = this.operations.batch(batchId)
     if (model) this.#root(batch.rootId, true)
@@ -460,11 +464,11 @@ export class Butler {
     return { total: files.length, failed: scan.failed, counts, files: page }
   }
 
-  aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel = 0) {
-    return this.#track(this.#aiSuggestion(scanId, fileId, level))
+  aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel = 0, signal?: AbortSignal) {
+    return this.#track(this.#aiSuggestion(scanId, fileId, level, signal))
   }
 
-  async #aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel) {
+  async #aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel, signal?: AbortSignal) {
     if (!this.config.enableAI) throw new ButlerError('SFB_AI_DISABLED', 'AI 仅在配置启用并逐次同意后可用。')
     const { root } = this.#readyScan(scanId, false)
     if (![1, 2, 3].includes(level) || level > privacy(root)) {
@@ -480,8 +484,11 @@ export class Butler {
     if (custom) return fallback
     if (!key) throw new ButlerError('SFB_AI_UNAVAILABLE', 'AI 服务密钥尚未配置。', true)
     const controller = new AbortController()
+    const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     this.#aiRequests.set(controller, root.id)
     try {
+      // The request is initiated synchronously while directory permissions are
+      // serialized with other processes. Only the response is awaited later.
       const request = this.#store.transaction(() => {
         this.#unchanged(root)
         if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
@@ -492,7 +499,7 @@ export class Butler {
           : level === 2 && !hidden(file.relativePath, file.identity) ? { name: file.name, relativePath: file.relativePath } : {}
         const { title, excerpt, name, relativePath } = data
         return { pending: suggestWithAI(suggestionEndpoint(this.config.aiEndpoint), this.config.aiModel, key, file,
-          { title, excerpt, name, relativePath }, controller.signal) }
+          { title, excerpt, name, relativePath }, requestSignal) }
       })
       const result = await request.pending
       this.#unchanged(root)

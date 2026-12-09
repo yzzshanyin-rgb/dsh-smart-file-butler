@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-26, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +25,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
         env:
-          SFB_TEST_WRITES: ${{ runner.os == 'macOS' && '1' || '' }}
+          SFB_TEST_WRITES: ${{ runner.os == 'macOS' && '1' || '0' }}
+      - run: SFB_TEST_WRITES=0 node --test test/operations.test.mjs
+        if: runner.os == 'macOS'
+      - run: SFB_BENCH_CI=1 node test/benchmark.mjs
       - run: npm pack --dry-run
 
   windows-build:

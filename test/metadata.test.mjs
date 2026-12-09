@@ -173,7 +173,7 @@ test('AI 出站请求按级别选择字段，拒绝超限并在撤销后停止',
 })
 
 test('内容生成的文件名在执行后重新扫描仍不进入 DSH 工具', {
-  skip: !process.env.SFB_TEST_WRITES || !canMove(),
+  skip: process.env.SFB_TEST_WRITES !== '1' || !canMove(),
 }, async (t) => {
   const folder = await mkdtemp(join(resolvedPath, '.sfb-test-private-name-'))
   const path = join(folder, 'input')

@@ -11,10 +11,16 @@
 #include <unistd.h>
 
 // Loaded in this short-lived process so the DSH Host never changes sandbox.
-extern int sandbox_init_with_parameters(const char *, uint64_t, const char *const *, char **);
+extern int sandbox_init_with_parameters(const char *, uint64_t, const char *const *, char **) __attribute__((weak_import));
+extern int sandbox_check(pid_t, const char *, int, ...) __attribute__((weak_import));
 
 enum { ROOT_FD = 3, SOURCE_FD = 4, MAX_COMPONENTS = 128 };
-enum { OK, SOURCE_CHANGED, TARGET_EXISTS, DENIED, UNSUPPORTED, CROSS_VOLUME, UNCERTAIN };
+enum {
+  OK = 0, SOURCE_CHANGED = 1, TARGET_EXISTS = 2, DENIED = 3, UNSUPPORTED = 4,
+  CROSS_VOLUME = 5, UNCERTAIN = 6, SANDBOX_UNAVAILABLE = 7, SANDBOX_SETUP_FAILED = 8,
+  INVALID_TARGET = 9,
+};
+enum { FILTER_NONE = 0, FILTER_PATH = 1 };
 
 static bool relative_path(const char *path) {
   if (!*path || strlen(path) >= 1024) return false;
@@ -119,21 +125,34 @@ static int restrict_writes(const char *root, const char *src, const char *dst) {
   const char *parent = dst + strlen(root) + 1;
   size_t count = 0;
   for (const char *slash = strchr(parent, '/'); slash; slash = strchr(slash + 1, '/')) {
-    if (count == MAX_COMPONENTS) return DENIED;
+    if (count == MAX_COMPONENTS) return INVALID_TARGET;
     snprintf(names[count], sizeof names[count], "DIR%zu", count);
     snprintf(absolute[count], sizeof absolute[count], "%.*s", (int)(slash - dst), dst);
     const size_t used = strlen(profile);
     const int written = snprintf(profile + used, sizeof profile - used,
       " (allow file-write-create (literal (param \"%s\")))", names[count]);
-    if (written < 0 || (size_t)written >= sizeof profile - used) return DENIED;
+    if (written < 0 || (size_t)written >= sizeof profile - used) return INVALID_TARGET;
     parameters[4 + 2 * count] = names[count];
     parameters[5 + 2 * count] = absolute[count];
     count++;
   }
+  if (!sandbox_init_with_parameters || !sandbox_check) return SANDBOX_UNAVAILABLE;
+  parameters[4 + 2 * count] = NULL;
   char *error = NULL;
+  errno = 0;
   const int result = sandbox_init_with_parameters(profile, 0, parameters, &error);
+  const int cause = errno;
+  const bool unavailable = cause == EPERM || cause == EACCES || cause == ENOSYS || cause == ENOTSUP ||
+    (error && (strstr(error, "Operation not permitted") || strstr(error, "Permission denied")));
   if (error) sandbox_free_error(error);
-  return result == 0 ? OK : UNSUPPORTED;
+  if (result != 0) return unavailable ? SANDBOX_UNAVAILABLE : SANDBOX_SETUP_FAILED;
+  // Query the kernel without creating a probe file. Both operations on the
+  // root itself must be denied by this per-operation profile.
+  const pid_t self = getpid();
+  if (sandbox_check(self, NULL, FILTER_NONE) != 1 ||
+      sandbox_check(self, "file-write-create", FILTER_PATH, root) != 1 ||
+      sandbox_check(self, "file-write-unlink", FILTER_PATH, root) != 1) return SANDBOX_SETUP_FAILED;
+  return OK;
 }
 
 static bool supported_volume(const struct statfs *fs, long case_sensitive) {
@@ -147,23 +166,25 @@ static int probe(const char *root) {
   if (fstatfs(ROOT_FD, &fs) < 0) return DENIED;
   const long case_sensitive = fpathconf(ROOT_FD, _PC_CASE_SENSITIVE);
   const bool writable = faccessat(ROOT_FD, ".", W_OK | X_OK, AT_EACCESS) == 0;
-  char *error = NULL;
-  const bool sandbox = sandbox_init_with_parameters(
-    "(version 1) (allow default) (deny file-write*)", 0, (const char *const[]){ NULL }, &error) == 0;
-  if (error) sandbox_free_error(error);
+  char source[2048], target[2048];
+  if (snprintf(source, sizeof source, "%s/.sfb-capability-source", root) >= (int)sizeof source ||
+      snprintf(target, sizeof target, "%s/.sfb-capability-directory/target", root) >= (int)sizeof target) return INVALID_TARGET;
+  const int sandbox = restrict_writes(root, source, target);
   printf("%s %ld %d %d %d %d %d\n", fs.f_fstypename, case_sensitive,
-    !!(fs.f_flags & MNT_LOCAL), !!(fs.f_flags & MNT_REMOVABLE), !!(fs.f_flags & MNT_RDONLY), writable, sandbox);
-  if (!sandbox || !supported_volume(&fs, case_sensitive)) return UNSUPPORTED;
+    !!(fs.f_flags & MNT_LOCAL), !!(fs.f_flags & MNT_REMOVABLE), !!(fs.f_flags & MNT_RDONLY), writable, sandbox == OK);
+  if (!supported_volume(&fs, case_sensitive)) return UNSUPPORTED;
+  if (sandbox != OK) return sandbox;
   return writable ? OK : DENIED;
 }
 
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--probe") && argv[2][0] == '/') return probe(argv[2]);
-  if (argc != 5 || argv[1][0] != '/' || !relative_path(argv[2]) || !relative_path(argv[3])) return DENIED;
+  if (argc != 5 || argv[1][0] != '/' || !relative_path(argv[2])) return DENIED;
+  if (!relative_path(argv[3])) return INVALID_TARGET;
   const char *root = argv[1], *source = argv[2], *target = argv[3];
   char from[2048], to[2048], target_copy[1024];
   if (snprintf(from, sizeof from, "%s/%s", root, source) >= (int)sizeof from ||
-      snprintf(to, sizeof to, "%s/%s", root, target) >= (int)sizeof to) return DENIED;
+      snprintf(to, sizeof to, "%s/%s", root, target) >= (int)sizeof to) return INVALID_TARGET;
   struct statfs fs;
   if (fstatfs(ROOT_FD, &fs) < 0 || !supported_volume(&fs, fpathconf(ROOT_FD, _PC_CASE_SENSITIVE))) return UNSUPPORTED;
   int result = restrict_writes(root, from, to);

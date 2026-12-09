@@ -81,9 +81,11 @@ export class Operations {
 
   approve(planId: string, expectedDigest: string, ownerId: string) {
     if (!ownerId) throw new ButlerError('SFB_APPROVAL_REQUIRED', '需要可信用户确认。')
+    const checkedRoot = this.writable(this.#plan(planId, expectedDigest).rootId)
+    this.#writableCapability(checkedRoot)
     return this.store.transaction(() => {
       const plan = this.#plan(planId, expectedDigest)
-      this.#writableCapability(this.writable(plan.rootId))
+      this.#checkRoot(plan.rootId, checkedRoot)
       if (!plan.operationCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
       if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
       const token = randomBytes(32).toString('base64url')
@@ -95,6 +97,14 @@ export class Operations {
       })
       return { token, expiresAt }
     })
+  }
+
+  #checkRoot(id: string, checked: Root) {
+    const root = this.writable(id)
+    if (root.id !== checked.id || root.revision !== checked.revision || root.identity !== checked.identity) {
+      throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
+    }
+    return root
   }
 
   start(planId: string, expectedDigest: string, token: string, ownerId: string) {
@@ -113,8 +123,12 @@ export class Operations {
       }
       return approval
     }
-    const previous = verifyApproval().batchId
+    const currentApproval = verifyApproval()
+    const previous = currentApproval.batchId
     if (previous) return this.batch(previous)
+    if (currentApproval.data.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
+    const checkedRoot = this.writable(this.#plan(planId, expectedDigest).rootId)
+    this.#writableCapability(checkedRoot)
     const lock = this.guard.lock(this.#lockPath)
     if (lock === undefined) throw new ButlerError('SFB_BUSY', '另一个整理批次正在执行。', true)
     try {
@@ -123,8 +137,7 @@ export class Operations {
         const approval = verifyApproval().data
         if (approval.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
         const plan = this.#plan(planId, expectedDigest)
-        const root = this.writable(plan.rootId)
-        this.#writableCapability(root)
+        const root = this.#checkRoot(plan.rootId, checkedRoot)
         if (root.id !== approval.rootId) throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
         if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
         const selected = plan.operations.filter((operation) => operation.selected && operation.type !== 'SKIP' && operation.target)
@@ -180,31 +193,32 @@ export class Operations {
     }
   }
 
+  #failure(entry: JournalEntry, error: unknown): JournalEntry {
+    const code = errorCode(error)
+    const state = code === 'SFB_NEEDS_RECOVERY' ? 'needs_recovery' :
+      ['SFB_TARGET_EXISTS', 'SFB_FILE_CHANGED', 'SFB_CANCELLED', 'SFB_UNDO_CONFLICT',
+        'SFB_RECOVERY_REQUIRED'].includes(code) ? 'skipped' : 'failed'
+    return { ...entry, state, code, finishedAt: Date.now() }
+  }
+
   async #run(batch: Batch, lock: number) {
     try {
       const entries = this.store.journal(batch.id)
       const blocked = this.store.unresolvedPaths()
+      let stopCode: string | undefined
       for (const entry of entries) {
         if (entry.state !== 'pending') continue
         await setImmediate()
-        if (this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite) break
         const prepared: JournalEntry = { ...entry, state: 'prepared', startedAt: Date.now() }
-        // The intent is committed before touching disk. The next transaction
-        // serializes an individual filesystem action with root policy updates.
-        this.store.transaction(() => {
-          this.store.saveEntry(prepared)
-          this.store.recordPrivateName(batch.rootPath, entry.operation)
-        })
-        this.store.transaction(() => {
-          let result: JournalEntry | undefined
-          let committed: string | undefined
+        let result: JournalEntry | undefined
+        const admitted = this.store.transaction(() => {
+          if (this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite) return
+          const root = this.writable(batch.rootId)
           try {
-            const root = this.writable(batch.rootId)
             const plan = this.store.planSummary(batch.planId)
             if (!plan || plan.root_id !== root.id || plan.digest !== batch.planDigest) {
               throw new ButlerError('SFB_PLAN_MISMATCH', '目录或计划已变化。')
             }
-            if (this.store.batchCancelled(batch.id)) throw new ButlerError('SFB_CANCELLED', '用户已取消。')
             const target = entry.operation.target!
             const sourcePath = pathKey(resolve(root.path, entry.operation.source))
             const targetPath = pathKey(resolve(root.path, target))
@@ -212,26 +226,42 @@ export class Operations {
               throw new ButlerError('SFB_RECOVERY_REQUIRED', '此路径已有待核实记录。')
             }
             this.#validateUndo(batch, entry.operation)
-            committed = this.guard.move(root, entry.operation, lock)
           } catch (error) {
-            const code = errorCode(error)
-            const state = code === 'SFB_NEEDS_RECOVERY' ? 'needs_recovery' :
-              ['SFB_TARGET_EXISTS', 'SFB_FILE_CHANGED', 'SFB_CANCELLED', 'SFB_UNDO_CONFLICT',
-                'SFB_RECOVERY_REQUIRED'].includes(code) ? 'skipped' : 'failed'
-            result = { ...prepared, state, code, finishedAt: Date.now() }
+            if (!(error instanceof ButlerError)) throw error
+            result = this.#failure(entry, error)
+            return
           }
-          result ??= this.#result(batch, prepared, committed!)
-          if (result.state === 'needs_recovery') {
-            blocked.add(pathKey(resolve(batch.rootPath, entry.operation.source)))
-            blocked.add(pathKey(resolve(batch.rootPath, entry.operation.target!)))
-          }
-          this.store.saveEntry(result)
-          this.#increment(batch, result)
-          this.store.saveBatch(batch)
+          // The committed intent admits this item under the current policy.
+          // Revocation can complete while it runs and prevents future intents.
+          this.store.saveEntry(prepared)
+          this.store.recordPrivateName(batch.rootPath, entry.operation)
+          return root
         })
+        if (!admitted && !result) break
+        let committed: string | undefined
+        if (admitted) {
+          try { committed = await this.guard.move(admitted, entry.operation, lock) } catch (error) {
+            result = this.#failure(prepared, error)
+          }
+        }
+        const recorded = this.store.transaction(() => {
+          const outcome = result ?? this.#result(batch, prepared, committed!)
+          this.store.saveEntry(outcome)
+          this.#increment(batch, outcome)
+          this.store.saveBatch(batch)
+          return outcome
+        })
+        if (recorded.state === 'needs_recovery') {
+          blocked.add(pathKey(resolve(batch.rootPath, entry.operation.source)))
+          blocked.add(pathKey(resolve(batch.rootPath, entry.operation.target!)))
+        }
+        if (recorded.code && ['SFB_SANDBOX_UNAVAILABLE', 'SFB_SANDBOX_SETUP_FAILED'].includes(recorded.code)) {
+          stopCode = recorded.code
+          break
+        }
       }
       const cancelled = this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite
-      this.#finish(batch, cancelled ? 'SFB_CANCELLED' : undefined)
+      this.#finish(batch, cancelled ? 'SFB_CANCELLED' : stopCode)
     } catch {
       // Keep prepared operations durable. Recovery checks their paths after
       // acquiring the interprocess lock and never resubmits the mutation.

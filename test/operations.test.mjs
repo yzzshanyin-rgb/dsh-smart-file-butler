@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Butler } from '../dist/butler.js'
@@ -12,7 +12,7 @@ import { Store } from '../dist/store.js'
 import { sealPlan } from '../dist/plans.js'
 import { resolvedPath } from './fixture.mjs'
 
-const moveOptions = { skip: !process.env.SFB_TEST_WRITES || !canMove() }
+const moveOptions = { skip: process.env.SFB_TEST_WRITES !== '1' || !canMove() }
 const subject = 'owner-1'
 
 async function fixture(t, allowWrite = true) {
@@ -209,8 +209,8 @@ test('取消批次、过期审批和撤销根目录权限分别能阻止操作',
   assert.deepEqual(butler.history(0, 25, undefined, true), [])
 })
 
-for (const point of ['before-move', 'after-move']) {
-  test(`进程中断后只核实预备日志和磁盘状态（${point}）`, moveOptions, async (t) => {
+for (const point of ['before-move', 'after-move', 'native-after-move']) {
+  test(`进程中断后只核实预备日志和磁盘状态（${point}）`, point === 'native-after-move' ? moveOptions : {}, async (t) => {
     const { butler, root, rootPath, config } = await fixture(t)
     await writeFile(join(rootPath, 'file.txt'), 'content')
     const plan = await planned(butler, root)
@@ -223,7 +223,7 @@ for (const point of ['before-move', 'after-move']) {
     t.after(() => reopened.close())
     const batch = reopened.history()[0]
     const entry = reopened.batch(batch.id).entries[0]
-    const moved = point === 'after-move'
+    const moved = point !== 'before-move'
     assert.equal(entry.state, moved ? 'succeeded' : 'skipped')
     assert.ok(batch.finishedAt)
     assert.equal(reopened.recovery(0, 25)[0].id, batch.id)
@@ -241,6 +241,81 @@ for (const point of ['before-move', 'after-move']) {
     await assert.rejects(readFile(join(rootPath, moved ? 'file.txt' : '文档/file.txt')), { code: 'ENOENT' })
   })
 }
+
+test('写入结果事务回滚后仍通过已提交的 prepared 核实，且执行不持 SQLite 写锁', async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await writeFile(join(rootPath, 'file.txt'), 'intact')
+  const plan = await planned(butler, root)
+  t.mock.method(Guard.prototype, 'capability', () => ({ canExecute: true }))
+  let calls = 0
+  t.mock.method(Guard.prototype, 'move', async function (entryRoot, operation) {
+    calls++
+    const separate = new DatabaseSync(join(config.stateDir, 'butler.sqlite3'))
+    try {
+      separate.exec('BEGIN IMMEDIATE')
+      assert.equal(separate.prepare('SELECT state FROM operation_journal WHERE id=?').get(operation.id).state, 'prepared')
+      separate.exec('COMMIT')
+    } finally {
+      separate.close()
+    }
+    const target = join(rootPath, operation.target)
+    await mkdir(dirname(target), { recursive: true })
+    await rename(join(rootPath, operation.source), target)
+    return this.status(entryRoot, operation.target)
+  })
+  const save = Store.prototype.saveBatch
+  let rolledBack = false
+  t.mock.method(Store.prototype, 'saveBatch', function (batch) {
+    if (!batch.finishedAt && !rolledBack && batch.successCount) {
+      rolledBack = true
+      throw new Error('test result commit failure')
+    }
+    return save.call(this, batch)
+  })
+  const batch = await butler.operations.wait(submit(butler, plan).id)
+  assert.equal(calls, 1)
+  assert.equal(rolledBack, true)
+  assert.equal(batch.interrupted, true)
+  assert.equal(butler.batch(batch.id).entries[0].state, 'succeeded')
+  assert.equal(await readFile(join(rootPath, '文档/file.txt'), 'utf8'), 'intact')
+})
+
+test('沙箱不可用时扫描和预览可用，显式拒绝审批', async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  await writeFile(join(rootPath, 'file.txt'), 'intact')
+  const plan = await planned(butler, root)
+  if (process.env.SFB_TEST_NO_SANDBOX !== '1') {
+    t.mock.method(Guard.prototype, 'capability', () => ({
+      readable: true, canPreview: true, canExecute: false, sandbox: false, code: 'SFB_SANDBOX_UNAVAILABLE',
+    }))
+  }
+  const capability = butler.rootCapability(root.id)
+  assert.equal(capability.canPreview, true)
+  assert.equal(capability.canExecute, false)
+  assert.equal(capability.code, 'SFB_SANDBOX_UNAVAILABLE')
+  assert.equal(plan.operationCount, 1)
+  assert.throws(() => submit(butler, plan), { code: 'SFB_SANDBOX_UNAVAILABLE' })
+  assert.equal(await readFile(join(rootPath, 'file.txt'), 'utf8'), 'intact')
+})
+
+test('报告按日志序号分段读取，跨页完整且有序', async (t) => {
+  const { butler, root, config } = await fixture(t)
+  const id = randomUUID()
+  const entries = Array.from({ length: 405 }, (_, ordinal) => ({
+    operation: { id: randomUUID(), source: `${ordinal}.txt` }, state: 'skipped',
+  }))
+  const store = new Store(config.stateDir, new Guard(config.stateDir))
+  try {
+    store.transaction(() => store.beginBatch({
+      id, rootId: root.id, planId: randomUUID(), startedAt: Date.now(), operationCount: entries.length,
+    }, entries))
+  } finally {
+    store.close()
+  }
+  const pages = [...butler.reportEntries(id)]
+  assert.deepEqual(pages.map((page) => page.length), [200, 200, 5])
+  assert.deepEqual(pages.flat(), entries)
+})
 
 test('状态不明的路径冻结跨重叠目录和重新授权生效', moveOptions, async (t) => {
   const { butler, root, rootPath, config } = await fixture(t)

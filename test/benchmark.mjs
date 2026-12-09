@@ -26,6 +26,10 @@ try {
   assert.equal(result.status, 'completed')
   assert.equal(result.files, 10_000)
   const ramMib = Math.round(process.resourceUsage().maxRSS / 1024)
+  if (process.env.SFB_BENCH_CI === '1') {
+    assert.ok(elapsed <= 20_000, `10,000-file scan took ${Math.round(elapsed)} ms`)
+    assert.ok(ramMib <= 256, `10,000-file scan used ${ramMib} MiB`)
+  }
   console.log(JSON.stringify({ platform: process.platform, arch: process.arch, files: result.files,
     directories: result.directories, elapsedMs: Math.round(elapsed), maxRamMiB: ramMib,
     fixture: relative(fixture, directory) }))
