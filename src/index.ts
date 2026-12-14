@@ -23,7 +23,7 @@ export function apply(ctx: Context, options: Settings) {
     })
   } catch (error) {
     const failure = stateFailure(error)
-    if (!failure) throw error
+    if (!failure || failure.code === 'SFB_BUSY') throw failure ?? error
     console.error('[smart-file-butler]', failure.code, failure.message)
     if (config.uiEnabled) registerWeb(ctx, { path: stateDirectory(config.stateDir), error: failure })
     return

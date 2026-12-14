@@ -15,6 +15,7 @@ type Entry = [string, 'directory' | 'file' | 'other' | 'error']
 interface NativePaths {
   openChild(fd: number, name: string, directory: boolean): number
   descriptorPath(fd: number): string
+  writableParent(fd: number): boolean
   caseSensitive(fd: number): boolean
   mountId(fd: number): bigint
   tryLock(fd: number, shared: boolean): boolean
@@ -87,9 +88,12 @@ const reservedNames = /^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$
 
 export function parts(path: string, portable = false): string[] {
   const components = path === '' ? [] : path.split('/')
+  if (portable && components.some((name) => Buffer.byteLength(name.normalize('NFD')) > 255)) {
+    throw new ButlerError('SFB_INVALID_TARGET', '名称过长，请缩短目标路径。')
+  }
   if (components.some((name) => !name || name === '.' || name === '..' || name.includes('\0') ||
     (portable && (/[<>:"\\|?*\u0000-\u001f\u007f]/u.test(name) || /[. ]$/u.test(name) ||
-      reservedNames.test(name) || Buffer.byteLength(name) > 255)))) {
+      reservedNames.test(name))))) {
     throw new ButlerError('SFB_PATH_ESCAPE', '相对路径包含非法路径分量。')
   }
   return components
@@ -348,7 +352,12 @@ export class Guard {
       if (absent) return ''
       try {
         const fd = this.open(root, parent, true)
-        try { return identity(fstatSync(fd, { bigint: true })) } finally { closeSync(fd) }
+        try {
+          if (canMove() && root.allowWrite && !this.#native.writableParent(fd)) {
+            throw new ButlerError('SFB_PERMISSION_DENIED', '无法在该父目录安全整理并撤销，请检查写入权限。')
+          }
+          return identity(fstatSync(fd, { bigint: true }))
+        } finally { closeSync(fd) }
       } catch (error) {
         if (!missingAllowed || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         absent = true
@@ -406,7 +415,8 @@ export class Guard {
           const kill = setTimeout(() => child.kill('SIGKILL'), 30_000)
           // `close` also follows a spawn error. Keep the lock and descriptors
           // alive until the process has stopped, even if it missed its timeout.
-          child.stdout!.on('data', (chunk) => { if (output.length < 8192) output += chunk })
+          child.stdout?.on('data', (chunk) => { if (output.length < 8192) output += chunk })
+          child.stdout?.on('error', () => { output = 'unverified' })
           child.on('error', () => {
             if (!child.pid) reject(new ButlerError('SFB_HELPER_NOT_STARTED', '安全移动组件未能启动，文件未移动。'))
           })

@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { sameAfterMove } from './guard.js'
 import type { Guard } from './guard.js'
-import { editPlan, sealPlan, Targets } from './plans.js'
+import { editPlan, sealPlan, summarizePlan, Targets } from './plans.js'
 import type { PlanEdit } from './plans.js'
 import { overlaps, pathKey } from './store.js'
 import type { Store } from './store.js'
@@ -52,6 +52,7 @@ export class Operations {
   #plan(id: string, expected: string) {
     const plan = this.store.plan(id)
     if (!plan) throw new ButlerError('SFB_PLAN_NOT_FOUND', '计划不存在或授权已撤销。')
+    if (plan.retryBatchId && plan.expiresAt <= Date.now()) throw this.store.staleRecovery()
     if (plan.expiresAt <= Date.now()) throw new ButlerError('SFB_PLAN_EXPIRED', '计划已过期，请重新生成。')
     if (plan.digest !== expected) throw new ButlerError('SFB_PLAN_MISMATCH', '预览已变化，请重新查看后确认。')
     return plan
@@ -88,7 +89,7 @@ export class Operations {
       const plan = this.#plan(planId, expectedDigest)
       this.#checkRoot(plan.rootId, checkedRoot)
       this.store.checkPlan(plan)
-      if (!plan.operationCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
+      if (!plan.operationCount || plan.operationCount !== summarizePlan(plan.operations).selectedCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
       if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
       const token = randomBytes(32).toString('base64url')
       const createdAt = Date.now()
@@ -97,7 +98,7 @@ export class Operations {
         tokenHash: digestToken(token), rootRevision: checkedRoot.revision, planId, planDigest: plan.digest, ownerId,
         rootId: plan.rootId, createdAt, expiresAt,
       })
-      return { token, expiresAt }
+      return { token, expiresAt, ...summarizePlan(plan.operations) }
     })
   }
 
@@ -164,9 +165,7 @@ export class Operations {
           id: randomUUID(), planId, planDigest: plan.digest, rootId: root.id, rootPath: root.path,
           scanId: plan.scanId, ruleVersion: plan.ruleVersion, startedAt: Date.now(),
           kind: plan.undoBatchId ? 'undo' : 'organize', reversesBatchId: plan.undoBatchId,
-          rootRevision: root.revision, selectedCount: selected.length, listedCount: plan.operations.length,
-          unselectedCount: plan.operations.filter((op) => op.type !== 'SKIP' && !op.selected).length,
-          blockedCount: plan.operations.filter((op) => op.type === 'SKIP').length,
+          ...summarizePlan(plan.operations), rootRevision: root.revision,
           status: 'running', operationCount: plan.operations.length, successCount: 0, failedCount: 0,
           skippedCount: plan.operations.length - selected.length, recoveryCount: 0,
         }
@@ -300,12 +299,16 @@ export class Operations {
     if (entry.state === 'needs_recovery') batch.recoveryCount++
   }
 
-  #finish(batch: Batch, interrupted?: string) {
+  #finish(batch: Batch, interrupted?: string, inspect?: 'prepared' | 'needs_recovery') {
     this.store.transaction(() => {
       batch.successCount = batch.failedCount = batch.skippedCount = batch.recoveryCount = 0
       let selectedSkipped = false
       if (interrupted === 'SFB_INTERRUPTED') batch.interrupted = true
-      for (const entry of this.store.journal(batch.id)) {
+      for (let entry of this.store.journal(batch.id)) {
+        if (entry.state === inspect && this.store.resolution(entry.operation.id)?.state !== 'resolved_manual') {
+          entry = this.#inspectRecovery(batch, entry)
+          this.store.saveEntry(entry)
+        }
         if (entry.state === 'pending') {
           entry.state = 'skipped'
           entry.code = interrupted ?? 'SFB_INTERRUPTED'
@@ -357,14 +360,7 @@ export class Operations {
   }
 
   #recoverInterrupted() {
-    for (const batch of this.store.activeBatches()) {
-      this.store.transaction(() => {
-        for (const entry of this.store.journal(batch.id)) {
-          if (entry.state === 'prepared') this.store.saveEntry(this.#inspectRecovery(batch, entry))
-        }
-      })
-      this.#finish(batch, 'SFB_INTERRUPTED')
-    }
+    for (const batch of this.store.activeBatches()) this.#finish(batch, 'SFB_INTERRUPTED', 'prepared')
   }
 
   reconcile(id: string) {
@@ -373,12 +369,7 @@ export class Operations {
     try {
       this.#recoverInterrupted()
       const batch = this.batch(id)
-      this.store.transaction(() => {
-        for (const entry of this.store.journal(id)) {
-          if (entry.state === 'needs_recovery' && this.store.resolution(entry.operation.id)?.state !== 'resolved_manual') this.store.saveEntry(this.#inspectRecovery(batch, entry))
-        }
-      })
-      this.#finish(batch, batch.interrupted ? 'SFB_INTERRUPTED' : undefined)
+      this.#finish(batch, undefined, 'needs_recovery')
       return this.batch(id)
     } finally {
       closeSync(lock)
@@ -429,7 +420,7 @@ export class Operations {
     const from = this.#observe(root, source, fingerprint)
     const to = this.#observe(root, target, fingerprint, true)
     const sameIdentity = from.actual?.split(':', 2).join(':') === fingerprint.split(':', 2).join(':')
-    if (from.state !== 'differs' || !sameIdentity || to.state !== 'missing') throw this.store.staleRecovery()
+    if (from.state !== 'differs' || !sameIdentity || from.actual?.split(':')[5] !== fingerprint.split(':')[5] || to.state !== 'missing') throw this.store.staleRecovery()
     const version = Number(state.version)
     return { version, source, target, original: fingerprint, observed: from.actual, revision: root.revision }
   }

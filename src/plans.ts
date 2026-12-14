@@ -160,7 +160,7 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
     const baseTarget = target
     operation.target = baseTarget
     const existing = identifyTarget(baseTarget)
-    if (existing) return skip(operation, '目标名称已被占用。', existing)
+    if (existing) return skip(operation, existing === 'SFB_PARENT_CHANGED' ? '父目录的实际拼写不同，请核对。' : '目标名称已被占用。', existing)
     const proposed = targets.plannedConflict(baseTarget)
     if (proposed === 'ancestor' || (proposed === 'leaf' && !template)) {
       return skip(operation, '目标与同一计划中的其他文件或目录冲突。', 'SFB_TARGET_EXISTS')
@@ -261,7 +261,7 @@ export function editPlan(guard: Guard, root: Root, plan: Plan, edits: PlanEdit[]
         throw new ButlerError('SFB_FILE_CHANGED', '源文件已变化，请重新扫描。', true)
       }
       const collision = targets.check(target) || targets.plannedConflict(target)
-      if (collision) return skip(candidate, '目标路径冲突。', 'SFB_TARGET_EXISTS')
+      if (collision) return skip(candidate, '目标路径冲突。', collision === 'SFB_PARENT_CHANGED' ? collision : 'SFB_TARGET_EXISTS')
       candidate.parents = guard.preflight(root, operation.source, target)
       targets.reserve(target)
       const { conflict: _conflict, ...clean } = candidate

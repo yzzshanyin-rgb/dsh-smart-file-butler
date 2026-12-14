@@ -90,6 +90,16 @@ static napi_value descriptor_path(napi_env env, napi_callback_info info) {
   return result;
 }
 
+static napi_value writable_parent(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t count = 1;
+  int32_t fd;
+  napi_get_cb_info(env, info, &count, &arg, NULL, NULL);
+  if (count != 1 || napi_get_value_int32(env, arg, &fd) != napi_ok) return fail(env, EINVAL);
+  napi_get_boolean(env, faccessat(fd, ".", W_OK | X_OK, AT_EACCESS) == 0, &result);
+  return result;
+}
+
 static napi_value case_sensitive(napi_env env, napi_callback_info info) {
   napi_value arg, result;
   size_t count = 1;
@@ -204,6 +214,7 @@ NAPI_MODULE_INIT() {
     { "openChild", NULL, open_child, NULL, NULL, NULL, napi_default, NULL },
     { "descriptorPath", NULL, descriptor_path, NULL, NULL, NULL, napi_default, NULL },
     { "tryLock", NULL, try_lock, NULL, NULL, NULL, napi_default, NULL },
+    { "writableParent", NULL, writable_parent, NULL, NULL, NULL, napi_default, NULL },
     { "caseSensitive", NULL, case_sensitive, NULL, NULL, NULL, napi_default, NULL },
     { "mountId", NULL, mount_id, NULL, NULL, NULL, napi_default, NULL },
     { "listChildren", NULL, list_children, NULL, NULL, NULL, napi_default, NULL }

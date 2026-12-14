@@ -119,6 +119,10 @@ function verifyBackup(file: string) {
     if (version >= 3) expected.push('private_names')
     if (expected.some((name) => !names.has(name))) throw new Error('missing tables')
     if (version >= 4) {
+      const triggers = db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger'").all().map((row) => row.name)
+      if (!['track_privacy','remove_privacy','update_privacy'].every((name) => triggers.includes(name))) {
+        throw new Error('missing privacy tracking')
+      }
       const required = {
         entries: ['file_id','name_lower','extension','category','size','modified_at','identity'],
         scans: ['generation','sealed','summary'], plans: ['scan_id','summary'], instance: ['uuid','privacy'],

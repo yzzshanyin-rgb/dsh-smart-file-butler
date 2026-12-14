@@ -174,3 +174,40 @@ test('v4 索引按字面、目录段和时间筛选，不允许追加或清理�
   assert.equal(clean().deleted, true)
   assert.equal(await readFile(join(input, '文档', 'Ab%_.txt'), 'utf8'), 'abc')
 })
+
+test('两个独立进程争用同一旧库只生成一份迁移备份', async (t) => {
+  const { spawn } = await import('node:child_process')
+  const { once } = await import('node:events')
+  const dir = await mkdtemp(join(resolvedPath, '.sfb-test-upgrade-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await new Butler(settings({ stateDir: dir })).close()
+  const db = new DatabaseSync(join(dir, 'butler.sqlite3'))
+  db.exec(`DROP TABLE recovery; DROP TABLE instance;
+    DROP TRIGGER track_privacy; DROP TRIGGER update_privacy; DROP TRIGGER remove_privacy;
+    DROP INDEX entries_by_path; DROP INDEX entries_by_type; DROP INDEX entries_by_category; DROP INDEX entries_by_time;
+    DROP INDEX entries_by_id; DROP INDEX plans_by_scan;
+    ALTER TABLE plans DROP COLUMN scan_id; ALTER TABLE plans DROP COLUMN summary;
+    ALTER TABLE scans DROP COLUMN generation; ALTER TABLE scans DROP COLUMN sealed; ALTER TABLE scans DROP COLUMN summary;
+    ${['file_id','name_lower','extension','category','size','modified_at','identity'].map((name) => 'ALTER TABLE entries DROP COLUMN ' + name + ';').join(' ')}
+    PRAGMA user_version=3;`)
+  db.close()
+  const { closeSync } = await import('node:fs')
+  const lock = new Guard(dir).lock(join(dir, 'backup.lock'))
+  try {
+    assert.throws(() => new Butler(settings({ stateDir: dir })), { code: 'SFB_BUSY' })
+    const old = new DatabaseSync(join(dir, 'butler.sqlite3'), { readOnly: true })
+    assert.equal(old.prepare('PRAGMA user_version').get().user_version, 3)
+    old.close()
+  } finally { closeSync(lock) }
+  const start = async () => {
+    const child = spawn(process.execPath, ['dist/cli.js', 'roots', '--state-dir', dir], { cwd: resolvedPath })
+    let errors = ''
+    child.stderr.on('data', (chunk) => { errors += chunk })
+    const [status] = await once(child, 'close')
+    assert.equal(status, 0, errors)
+  }
+  await Promise.all([start(), start()])
+  const migrations = listBackups(dir).filter((item) => item.kind === 'migration')
+  assert.equal(migrations.length, 1)
+  assert.equal(checkBackup(dir, migrations[0].name).version, 3)
+})

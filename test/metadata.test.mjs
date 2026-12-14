@@ -257,3 +257,51 @@ test('标题按字素收短并保留模板、扩展名和编号', async () => {
   assert.ok(Buffer.byteLength(name.normalize('NFD')) <= 255)
   assert.match(name, /^前缀-[合同é]+-后缀_2\.txt$/u)
 })
+
+test('L0 到 L3 与 DSH 共享和 Web 服务独立，取消、超时、文件变化均不发出请求', async (t) => {
+  const folder = await mkdtemp(join(resolvedPath, '.sfb-test-matrix-'))
+  const input = join(folder, 'PRIVATE_DIRECTORY')
+  await mkdir(input)
+  const name = 'MARKER_NAME.md'
+  await writeFile(join(input, name), '# MARKER_TITLE\nMARKER_BODY')
+  const old = process.env.SFB_AI_API_KEY
+  process.env.SFB_AI_API_KEY = 'test-only'
+  const logs = []
+  const service = new Butler(settings({ stateDir: join(folder, 'state'), enableAI: true,
+    aiEndpoint: 'https://example.test/chat', aiModel: 'fixture' }), (...args) => logs.push(args))
+  t.after(async () => {
+    if (old === undefined) delete process.env.SFB_AI_API_KEY
+    else process.env.SFB_AI_API_KEY = old
+    await service.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+  const request = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected request') })
+  let root = service.authorize(input)
+  const { id } = await service.waitForScan(service.startScan(root.id).id)
+  const file = service.search(id, {}).files[0]
+  for (const level of [0, 1, 2, 3]) for (const share of [false, true]) for (const enable of [false, true]) {
+    root = service.updateRoot(root.id, { expectedRevision: root.revision, aiPrivacy: level, shareMetadata: share })
+    service.config.enableAI = enable
+    assert.equal(service.roots(true).length, Number(share && level >= 2))
+    const preview = () => service.aiPreview('owner', id, file.id, level)
+    if (!level || !enable) {
+      assert.throws(preview, { code: !enable ? 'SFB_AI_DISABLED' : 'SFB_AI_PRIVACY' })
+      continue
+    }
+    const grant = preview()
+    assert.equal('name' in grant.fields, level === 2)
+    assert.equal('relativePath' in grant.fields, level === 2)
+    assert.equal('excerpt' in grant.fields, level === 3)
+    service.cancelAI('owner', grant.token)
+    await assert.rejects(service.aiSuggestion(id, file.id, level, undefined, 'owner', grant.token), { code: 'SFB_AI_PREVIEW_STALE' })
+  }
+  const grant = service.aiPreview('owner', id, file.id, 3)
+  const clock = t.mock.method(Date, 'now', () => grant.expires + 1)
+  await assert.rejects(service.aiSuggestion(id, file.id, 3, undefined, 'owner', grant.token), { code: 'SFB_AI_PREVIEW_STALE' })
+  clock.mock.restore()
+  const changed = service.aiPreview('owner', id, file.id, 3)
+  await writeFile(join(input, name), 'edited')
+  await assert.rejects(service.aiSuggestion(id, file.id, 3, undefined, 'owner', changed.token), { code: 'SFB_AI_PREVIEW_STALE' })
+  assert.equal(request.mock.callCount(), 0)
+  assert.doesNotMatch(JSON.stringify(logs), /MARKER_|PRIVATE_DIRECTORY|test-only/u)
+})

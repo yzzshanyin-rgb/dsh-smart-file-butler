@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { summarizePlan } from './plans.js'
 import type { Filters } from './scope.js'
-import { changed, makeScope, rulesRevision } from './scope.js'
+import { changed, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
 import { closeSync, constants, openSync, statfsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -49,7 +49,7 @@ export class Store {
           if (version) {
             const space = statfsSync(path)
             const bytes = Number(db.prepare('PRAGMA page_count').get()?.page_count) * Number(db.prepare('PRAGMA page_size').get()?.page_size)
-            if (space.bavail * space.bsize < bytes * 4) throw new ButlerError('SFB_STATE_MIGRATION', '升级空间不足，请先释放磁盘空间。')
+            if (space.bavail * space.bsize < bytes * 5) throw new ButlerError('SFB_STATE_MIGRATION', '升级空间不足，请先释放磁盘空间。')
             this.#backup('migration')
           }
           this.transaction(() => {
@@ -302,6 +302,7 @@ export class Store {
       this.#db.prepare(`UPDATE scans SET cancel_requested=1, data=json_set(data,'$.invalidated',json('true'),'$.status',
         CASE WHEN json_extract(data,'$.status') IN ('pending','running') THEN 'cancelled' ELSE json_extract(data,'$.status') END)
         WHERE root_id=? AND (? OR json_extract(data,'$.status') IN ('pending','running'))`).run(id, Number(rescan))
+      this.releaseExpired()
       return { root, changed: true }
     })
   }
@@ -329,7 +330,26 @@ export class Store {
     if (!scope || !scan || scan.invalidated || !scan.generation) throw changed()
     const model = scope.channel === 'model'
     if (model && (!root.shareMetadata || (root.aiPrivacy ?? 2) < 2)) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '模型共享已关闭。')
-    if (scope.scopeDigest !== makeScope(root, scan, model, this.visibility(model), scope.filters, scope.count).scopeDigest) throw changed()
+    const revision = this.visibility(model)
+    if (scope.scopeDigest !== makeScope(root, scan, model, revision, scope.filters, scope.count).scopeDigest) throw changed()
+    // Re-evaluate on the same snapshot used for approval, including the
+    // intersection with additional plan settings. A digest is not authority.
+    const extra = filters({ ...plan.options?.filters, extension: plan.options?.extension ?? plan.options?.filters?.extension,
+      category: plan.options?.category ?? plan.options?.filters?.category })
+    const hidden = model ? this.privateNames(root.path) : undefined
+    const { where, args } = this.#predicate(scan.id, scope.filters)
+    const checkExtra = Object.keys(extra).length > 0
+    const rows = this.#db.prepare(`SELECT file_id,relative_path,identity${checkExtra ? ',data' : ''} FROM entries
+      WHERE ${where} ORDER BY relative_path COLLATE BINARY`).iterate(...args)
+    let count = 0, index = 0
+    for (const row of rows) {
+      if (hidden?.(String(row.relative_path), String(row.identity))) continue
+      count++
+      if (checkExtra && !matchesFilter(decode<FileRecord>(row.data)!, extra)) continue
+      const op = plan.operations[index++]
+      if (!op || op.fileId !== row.file_id || op.source !== row.relative_path) throw changed()
+    }
+    if (count !== scope.count || index !== plan.operations.length) throw changed()
   }
 
   planForBatch(id: string) {
@@ -340,6 +360,7 @@ export class Store {
     this.transaction(() => {
       if (this.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '计划已开始执行。')
       if (this.plan(plan.id)?.digest !== expected) throw new ButlerError('SFB_PLAN_MISMATCH', '计划已变化。')
+      if (plan.expiresAt <= Date.now()) throw new ButlerError('SFB_PLAN_EXPIRED', '此预览已经过期。')
       this.checkPlan(plan)
       if (plan.digest !== expected) this.#db.prepare('DELETE FROM approvals WHERE plan_id=?').run(plan.id)
       this.#db.prepare('UPDATE plans SET data=?, expires_at=?, digest=?, summary=? WHERE id=?')
@@ -500,7 +521,11 @@ export class Store {
         return
       }
     }
-    if (!uncertain && !ready && !batch.interrupted) return
+    if (!uncertain && !ready && !batch.interrupted) {
+      if (done && batch.finishedAt) this.#db.prepare(`UPDATE recovery SET state='resolved',version=version+1,updated_at=?
+        WHERE original_id=? AND state='uncertain'`).run(Date.now(), op.id)
+      return
+    }
     const next = uncertain ? 'uncertain' : ready ? 'ready' : 'resolved'
     this.#db.prepare(`INSERT INTO recovery(original_id,batch_id,state,version,updated_at) VALUES(?,?,?,1,?)
       ON CONFLICT(original_id) DO UPDATE SET state=excluded.state,version=version+1,updated_at=excluded.updated_at
@@ -526,6 +551,11 @@ export class Store {
       }
       this.releaseExpired()
     }
+  }
+
+  pendingCount() {
+    return Number(this.#db.prepare(`SELECT count(*) AS n FROM recovery
+      WHERE state IN ('ready','preview','running','uncertain')`).get()?.n)
   }
 
   recoveryBatches(offset: number, limit: number, processed = false) {
@@ -607,7 +637,12 @@ export class Store {
   }
 
   revoke(id: string) {
-    return this.#db.prepare('DELETE FROM roots WHERE id=?').run(id).changes !== 0
+    return this.transaction(() => {
+      this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(id)
+      const revoked = this.#db.prepare('DELETE FROM roots WHERE id=?').run(id).changes !== 0
+      this.releaseExpired()
+      return revoked
+    })
   }
 
   scan(id: string) {
@@ -701,7 +736,7 @@ export class Store {
       WHERE scan_id=? AND kind='file' GROUP BY category`).all(id).map((row) => [String(row.category), Number(row.n)]))
   }
 
-  query(id: string, query: Filters, offset: number, limit: number) {
+  #predicate(id: string, query: Filters) {
     const clauses = ["scan_id=?", "kind='file'"]
     const args: (string | number)[] = [id]
     for (const [key, sql] of Object.entries({ name: 'instr(name_lower,?)>0', extension: 'extension=?',
@@ -713,7 +748,11 @@ export class Store {
       clauses.push('relative_path>=? AND relative_path<?')
       args.push(query.directory + '/', query.directory + '0')
     }
-    const where = clauses.join(' AND ')
+    return { where: clauses.join(' AND '), args }
+  }
+
+  query(id: string, query: Filters, offset: number, limit: number) {
+    const { where, args } = this.#predicate(id, query)
     const total = Number(this.#db.prepare(`SELECT count(*) AS n FROM entries WHERE ${where}`).get(...args)?.n)
     const files = limit > 0 ? this.#db.prepare(`SELECT data FROM entries WHERE ${where} ORDER BY relative_path COLLATE BINARY LIMIT ? OFFSET ?`)
       .all(...args, limit, offset).map((row) => decode<FileRecord>(row.data)!) : []

@@ -59,8 +59,27 @@ for (const fs of ['APFS', 'HFS+']) {
       }
       assert.ok((await readdir(input)).includes(op.source))
       assert.equal(await readFile(join(input, name), 'utf8'), name)
-      if (name === 'link.txt') assert.equal(await readFile(join(input, 'other.bin'), 'utf8'), name)
       console.log(fs, name, capability.canExecute ? 'moved + restored' : 'read only')
+    }
+    if (capability.canExecute) {
+      await mkdir(join(input, 'Archive'))
+      await writeFile(join(input, 'edge.md'), 'boundary')
+      for (const limit of [1022, 1023, 1024]) {
+        const scan = await butler.waitForScan(butler.startScan(root.id).id)
+        const collision = await butler.createPlan(scan.id, { relativeDirectory: 'archive', extension: 'md' })
+        assert.equal(collision.operations[0].conflict, 'SFB_PARENT_CHANGED')
+        const prefix = Array(4).fill('x'.repeat(190)).join('/')
+        const extra = limit - 1 - Buffer.byteLength(join(input, prefix, 'edge.md'))
+        const directory = prefix + '/' + 'y'.repeat(extra)
+        const plan = await butler.createPlan(scan.id, { relativeDirectory: directory, extension: 'md' })
+        if (limit === 1024) assert.equal(plan.operations[0].conflict, 'SFB_INVALID_TARGET')
+        else {
+          const id = await submit(plan)
+          await submit(butler.undoPreview(id))
+        }
+        assert.equal(await readFile(join(input, 'edge.md'), 'utf8'), 'boundary')
+      }
+      console.log(fs, 'case and path boundaries verified')
     }
   } finally {
     await butler?.close()

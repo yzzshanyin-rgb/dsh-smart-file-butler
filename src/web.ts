@@ -212,8 +212,13 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
         writable: canMove(), excludedNames, retention: butler.config.historyRetentionDays,
         ai: butler.config.enableAI ? { host: new URL(butler.config.aiEndpoint).host, model: butler.config.aiModel } : null }
     case 'root-add': {
-      return butler.authorize(string(args.path), integer(args.maxDepth, butler.config.maxDepth, 64),
-        strings(args.exclude), boolean(args.shareMetadata), boolean(args.allowWrite), privacyLevel())
+      try {
+        return butler.authorize(string(args.path), integer(args.maxDepth, butler.config.maxDepth, 64),
+          strings(args.exclude), boolean(args.shareMetadata), boolean(args.allowWrite), privacyLevel())
+      } catch (error) {
+        if (errorCode(error) === 'SFB_INVALID_ARGUMENT') throw new ButlerError('SFB_INVALID_CONFIG', '目录设置格式无效。')
+        throw error
+      }
     }
     case 'root-impact': return butler.impact(uid(args.rootId))
     case 'root-update': {
@@ -241,6 +246,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'scan-status': return butler.status(uid(args.scanId), false, offset, limit)
     case 'classify': return butler.classifications(uid(args.scanId), offset, limit, false,
       args.mode === 'content' ? 'content' : 'rules')
+    case 'ai-cancel': return butler.cancelAI(owner.id, uid(args.token))
     case 'ai-preview': return butler.aiPreview(owner.id, uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel)
     case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel, signal,
       owner.id, optional(args.token) ?? '')
@@ -256,7 +262,8 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
       const scanId = uid(args.scanId)
       if (!args.scope) throw new ButlerError('SFB_SCOPE_CHANGED', '请刷新并确认预览范围。')
       const scope = object(args.scope) as unknown as Scope
-      if (butler.status(scanId).status === 'partial' && !boolean(args.confirmPartial)) {
+      if (!scope.filters || typeof scope.filters !== 'object' || Array.isArray(scope.filters)) return invalid()
+      if (!boolean(args.confirmPartial) && butler.status(scanId).status === 'partial') {
         throw new ButlerError('SFB_SCOPE_CHANGED', '请确认仅预览本次扫描已读取的文件。')
       }
       return planPage(await butler.createPlan(scanId, { scope,
@@ -284,6 +291,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     }
     case 'batch-cancel': return { requested: butler.operations.cancel(uid(args.batchId)) }
     case 'reconcile': return butler.operations.reconcile(uid(args.batchId))
+    case 'recovery-count': return butler.pendingCount()
     case 'recovery': return butler.recovery(offset, limit, boolean(args.processed))
     case 'recovery-abandon': return butler.operations.abandon(uid(args.id), integer(args.version, 0, Number.MAX_SAFE_INTEGER), owner.id)
     case 'recovery-observe': return butler.operations.observeManual(uid(args.id), owner.id)
@@ -428,12 +436,15 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       res.once('close', disconnect)
       try {
         const args = await body(req)
-        if (sessions.get(browser) !== session || session.expiresAt <= Date.now() || 'rejection' in connection.admit(req)) {
+        const admitted = connection.admit(req)
+        if (sessions.get(browser) !== session || session.expiresAt <= Date.now() || 'rejection' in admitted ||
+            admitted.peer !== lastPeer || admitted.peer !== connection.browserPeer || admitted.peer.principal.kind !== 'owner') {
           expire(browser)
           throw new ButlerError('SFB_FORBIDDEN', '会话已过期，请刷新后重新审阅。')
         }
         const data = service instanceof Butler ? await dispatch(service, args, session,
           AbortSignal.any([controller.signal, session.controller.signal])) : dispatchDiagnostics(service, args)
+        if (session.controller.signal.aborted || session.expiresAt <= Date.now()) throw new ButlerError('SFB_FORBIDDEN', '会话已过期，请刷新后重新审阅。')
         if (!res.destroyed) json(res, 200, { data })
       } finally {
         res.off('close', disconnect)
@@ -453,7 +464,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const batch = service.operations.batch(grant.batchId)
       res.writeHead(200, { ...defaultHeaders, 'content-type': 'application/json; charset=utf-8',
         'content-disposition': `attachment; filename="smart-file-${batch.id}.json"` })
-      await pipeline(reportJson(service, batch), res)
+      await pipeline(reportJson(service, batch), res, { signal: session.controller.signal })
     })
   })
 }

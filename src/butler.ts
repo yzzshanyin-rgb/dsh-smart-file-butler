@@ -80,7 +80,10 @@ export class Butler {
     for (const [key, grant] of this.#confirmations) if (grant.owner === id) this.#confirmations.delete(key)
     this.#invalidateDuplicates((job) => job.owner === id)
     this.operations.expireOwner(id)
-    if (!this.#closed) this.#store.expireOwner(id)
+    if (!this.#closed) {
+      try { this.#store.expireOwner(id) }
+      catch (error) { this.log('warn', 'session-expire', { code: errorCode(error) }) }
+    }
   }
 
   capacity(rootId: string) {
@@ -101,6 +104,10 @@ export class Butler {
   backup() {
     this.#store.backup()
     return this.database()
+  }
+
+  pendingCount() {
+    return this.#store.pendingCount()
   }
 
   recovery(offset: number, limit: number, processed = false) {
@@ -156,7 +163,10 @@ export class Butler {
       if (options.exclude !== undefined) root.exclude = options.exclude
       if (options.allowWrite !== undefined && Boolean(current.allowWrite) !== options.allowWrite) root.allowWrite = options.allowWrite
       if (options.aiPrivacy !== undefined && privacy(current) !== options.aiPrivacy) root.aiPrivacy = options.aiPrivacy
-      if (options.shareMetadata !== undefined) root.shareMetadata = options.shareMetadata
+      if (options.shareMetadata !== undefined && options.shareMetadata !== current.shareMetadata) {
+        root.aiPrivacy ??= privacy(current)
+        root.shareMetadata = options.shareMetadata
+      }
       if (privacy(root) < 2) root.shareMetadata = false
       this.#validateRootSettings(root.maxDepth, root.exclude, root.aiPrivacy)
       return root
@@ -279,7 +289,7 @@ export class Butler {
       return { ...scan, files, directories: visible.length - files, skipped: 0, failed: warnings.length, warnings,
         entries: visible.slice(offset, offset + limit) }
     }
-    return { ...scan, entries: limit > 0 ? this.#store.page(id, offset, limit) : [] }
+    return { ...scan, counts: scan.generation ? this.#store.counts(id) : undefined, entries: limit > 0 ? this.#store.page(id, offset, limit) : [] }
   }
 
   privatePaths(rootId: string) {
@@ -452,11 +462,15 @@ export class Butler {
     let results = 0, paths = 0, ended = 0
     for (const job of [...this.#duplicatesById.values()].reverse()) {
       if (!job.expires) continue
+      if (job.expires <= Date.now()) {
+        this.#duplicatesById.delete(job.jobId)
+        continue
+      }
       if (job.result) {
         results++
         paths += job.result.groups.reduce((sum, group) => sum + group.count, 0)
       }
-      if (job.expires <= Date.now() || results > 5 || paths > 100_000 || ++ended > 64) {
+      if (results > 5 || paths > 100_000 || ++ended > 64) {
         this.#duplicatesById.delete(job.jobId)
         delete job.result
       }
@@ -705,8 +719,13 @@ export class Butler {
     return new ButlerError('SFB_AI_PREVIEW_STALE', '发送许可已失效或字段已改变，请重新核对。')
   }
 
+  cancelAI(owner: string, token: string) {
+    if (this.#confirmations.get(token)?.owner === owner) this.#confirmations.delete(token)
+    return { cancelled: true }
+  }
+
   aiPreview(owner: string, scanId: string, fileId: string, level: PrivacyLevel) {
-    if (!owner) throw this.#staleAI()
+    if (!owner || this.#closed) throw this.#staleAI()
     const candidate = this.#candidate(scanId, fileId, level)
     candidate.check()
     if (candidate.custom) return { local: candidate.local }
@@ -792,7 +811,9 @@ export class Butler {
   }
 
   async #createPlan(scanId: string, options: PlanOptions, model: boolean, signal?: AbortSignal) {
+    if (options.scope && !this.#store.scan(scanId)) throw changed()
     const { root, scan } = this.#readyScan(scanId, model)
+    if (options.scope && !options.scope.filters) throw changed()
     const check = () => {
       signal?.throwIfAborted()
       if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')

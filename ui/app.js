@@ -207,9 +207,9 @@ function latest(list, id) {
 }
 
 async function overview() {
-  const recovery = await api('recovery', { limit: 100 })
-  const attention = recovery.length || state.database?.restored ? section('需要核对',
-    el('p', state.database?.restored ? '数据库已从备份恢复，请核对操作历史并重新确认目录权限。' : `有 ${recovery.reduce((n, batch) => n + batch.items, 0)} 项待处理。`),
+  const recovery = await api('recovery-count')
+  const attention = recovery || state.database?.restored ? section('需要核对',
+    el('p', state.database?.restored ? '数据库已从备份恢复，请核对操作历史并重新确认目录权限。' : `有 ${recovery} 项待处理。`),
     button('打开异常恢复', () => view('recovery'))) : null
   if (!state.root) return add(el('div'), attention,
     section(null, el('p', '添加一个文件夹后即可开始扫描。'), button('添加目录', () => view('settings'), 'primary')))
@@ -314,7 +314,8 @@ async function scans(forDuplicates = false) {
     }
     return content
   }
-  const scan = await api('scan-status', { scanId: current.id, offset: state.offset, limit: pageSize })
+  const scan = await api('scan-status', { scanId: current.id, offset: state.offset,
+    limit: ['completed', 'partial'].includes(current.status) ? 0 : pageSize })
   content.append(metrics(['状态', pretty(scan.status)], ['文件', scan.files], ['子目录', scan.directories], ['跳过', scan.skipped], ['失败', scan.failed]))
   if (scan.warnings.length) content.append(section('扫描问题', add(el('ul'), ...scan.warnings.map((warning) =>
     el('li', `${warning.path || '根目录'} · ${warning.code}`)))))
@@ -324,7 +325,7 @@ async function scans(forDuplicates = false) {
     return content
   }
   if (['completed', 'partial'].includes(scan.status)) {
-    const classification = await api('classify', { scanId: scan.id, limit: 0 })
+    const classification = { counts: scan.counts ?? {} }
     content.append(section('扫描时分类', metrics(...Object.entries(classification.counts))))
     const applied = state.search ?? {}
     const controls = {
@@ -396,6 +397,7 @@ async function reviewAI(ids, level, signal, previous = []) {
     el('p', '片段可能包含敏感信息。发送后无法撤回。')),
     [['cancel', '取消'], ['offline', '使用离线规则'], ...(level > 1 ? [['1', '仅本次使用基础字段']] : []),
       ...(level === 3 && !preview.protected ? [['2', '允许加入路径并重新核对']] : []), ['send', '确认本次发送']])
+  if (selection !== 'send') await api('ai-cancel', { token: preview.token })
   if (selection === '1' || selection === '2') return reviewAI(ids, Number(selection), signal, names)
   if (selection === 'offline') return { source: 'rules' }
   if (selection !== 'send') return
@@ -418,9 +420,12 @@ async function planView() {
   const template = input('text', '', '{date}_{seq}')
   const extension = input('text', '', '全部类型')
   const eligible = latest(scans.filter((scan) => ['completed', 'partial'].includes(scan.status)), state.scan)
+  const selectedPlan = plans.find((item) => item.id === state.plan)
+  const existingScope = selectedPlan?.scope
   const container = add(el('div'), section('生成预览', toolbar(field('整理方式', modes), field('模板', template),
     field('仅处理扩展名', extension), field('目标目录模板', destination), field('仅处理子分类', subtype),
     field('模板日期来源', dates), content.label, button('生成', async () => {
+      if (existingScope?.kind === 'filtered' && !confirm(`这将按新条件从本次扫描的 ${eligible.files} 个文件重新生成预览，是否继续？`)) return
       if (!await leave()) return
       const { scope } = await api('search', { scanId: eligible.id, extension: extension.value, limit: 0 })
       if (eligible.status === 'partial' && !confirm('本次扫描不完整，是否只预览已读取的文件？')) return
@@ -439,6 +444,17 @@ async function planView() {
     plan = await api('plan-detail', { planId: state.plan, view: state.planView, limit: pageSize, offset: state.offset })
   } catch (error) {
     if (error.code !== 'SFB_PLAN_EXPIRED' && error.code !== 'SFB_PLAN_NOT_FOUND') throw error
+    if (error.code === 'SFB_PLAN_EXPIRED') {
+      const previous = state.reviewed
+      if (previous?.id === state.plan && previous.rootId === state.root && previous.scope?.channel === 'local') {
+        container.append(button('按原范围重新生成', async () => {
+          if (!confirm('重新验证原范围并生成新预览？旧审批和手动调整不再沿用。')) return
+          const next = await api('plan', { ...previous.options, scanId: previous.scanId, scope: previous.scope,
+            confirmPartial: previous.partial })
+          await view('plan', next.id)
+        }))
+      }
+    }
     container.append(section(null, el('p', error.message, 'error'), el('p', '请用上方设置重新生成预览。')))
     return container
   }
@@ -446,7 +462,9 @@ async function planView() {
   if (!root || plan.rootId !== state.root) return section('目录已变化', el('p', '请切换至原目录后重新核对预览。'))
   const capability = await api('root-capability', { rootId: plan.rootId })
   if (plan.rootId !== state.root || plan.id !== state.plan) return container
-  const used = plans.find((item) => item.id === plan.id)?.batchId
+  state.reviewed = { id: plan.id, rootId: plan.rootId, scanId: plan.scanId, scope: plan.scope, options: plan.options,
+    partial: scans.find((item) => item.id === plan.scanId)?.status === 'partial' }
+  const used = selectedPlan?.batchId
   if (used) {
     container.append(section(null, el('p', '此预览已有执行记录。'), button('查看结果', () => view('history', used))))
     return container
@@ -454,11 +472,11 @@ async function planView() {
   const dirty = new Map()
   const edits = []
   const rows = plan.operations.map((item) => {
-    const check = checked('', item.selected)
+    const check = checked('', item.selected, item.conflict === 'SFB_HARDLINK_READ_ONLY')
     check.control.setAttribute('aria-label', `选择 ${item.source}`)
     const target = input('text', item.target ?? '', '填写相对目标路径')
     target.setAttribute('aria-label', `${item.source} 的目标位置`)
-    target.readOnly = Boolean(plan.undoBatchId)
+    target.readOnly = Boolean(plan.undoBatchId) || check.control.disabled
     let privateName = false
     const change = () => dirty.set(item.id, {
       id: item.id, selected: check.control.checked, target: target.value !== (item.target ?? '') ? target.value : undefined, privateName,
@@ -576,6 +594,7 @@ async function planView() {
       button('取消本页选择', () => { for (const row of edits) { row.check.checked = false; row.change() } }),
       button('保存本页调整', async () => { await save(); await render() }),
       button('取消整理', async () => {
+        if (dirty.size && !confirm('确认放弃本页修改并丢弃预览？')) return
         await api('plan-discard', { planId: plan.id, digest: plan.digest })
         draft = null
         state.plan = null
@@ -955,6 +974,27 @@ rootPicker.addEventListener('change', async () => {
     await page(0)
   } catch (error) { showError(error) }
 })
+async function syncAccess() {
+  if (state.database?.degraded || !state.root || panel.getAttribute('aria-busy') === 'true') return
+  const id = state.root
+  const { roots } = await api('roots')
+  if (id !== state.root) return
+  const latest = roots.find((root) => root.id === id)
+  if (latest?.revision === currentRoot()?.revision) return
+  if (latest && state.view === 'settings') return // Keep the conflict and draft for review.
+  draft = state.reviewed = state.plan = state.scan = state.search = null
+  duplicateJobs.clear()
+  for (const request of requests) request.abort()
+  document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close())
+  panel.replaceChildren()
+  await refreshRoots()
+  await view('overview')
+  notify(latest ? '目录权限已更新，请重新核对。' : '原目录权限已撤销。')
+}
+window.addEventListener('focus', () => syncAccess().catch(showError))
+setInterval(() => {
+  if (!document.hidden && state.root) syncAccess().catch(showError)
+}, 5000)
 async function initialize() {
   state.database = await api('database')
   if (state.database.degraded) {
