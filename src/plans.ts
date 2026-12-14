@@ -1,6 +1,6 @@
 import { digest, rulesRevision } from './scope.js'
 import { randomUUID } from 'node:crypto'
-import { dirname, extname, posix } from 'node:path'
+import { dirname, posix } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { contentClassification, directoryFor, documentDate, matches, rename, validateDirectoryTemplate, validateTemplate } from './classification.js'
 import { parts } from './guard.js'
@@ -144,7 +144,9 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
       operation.contentDerived = true
       if (privateIndex >= 0) operation.privateDirectory = directory.split('/').slice(0, privateIndex + 1).join('/')
     }
-    const name = template ? rename(file, template, category, sequence, options.dateSource) : file.name
+    const budget = Math.min(255, 1022 - Buffer.byteLength(posix.join(root.path, directory).normalize('NFD')))
+    const format = (suffix = '') => rename(file, template!, category, sequence, options.dateSource, suffix, budget)
+    const name = template ? format() : file.name
     const target = directory ? `${directory}/${name}` : name
     if (target === file.relativePath) return skip(operation, '已处于目标位置。')
 
@@ -165,11 +167,9 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
     }
     let candidate = baseTarget
     if (proposed === 'leaf') {
-      const extension = extname(name)
-      const stem = extension ? name.slice(0, -extension.length) : name
       let number = 2
       for (; number <= 1000; number++) {
-        candidate = posix.join(directory, `${stem}_${number}${extension}`)
+        candidate = posix.join(directory, format(`_${number}`))
         if (!targets.plannedConflict(candidate) && !identifyTarget(candidate)) break
       }
       if (number > 1000) return skip(operation, '无法分配唯一的文件名。', 'SFB_TARGET_EXISTS')

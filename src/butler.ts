@@ -5,7 +5,7 @@ import { suggestWithAI, suggestionEndpoint } from './ai.js'
 import { classify, contentClassification, matches, validateRules } from './classification.js'
 import { fingerprint, Guard, identity } from './guard.js'
 import { Operations } from './operations.js'
-import { changed, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
+import { changed, digest, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
 import type { Filters } from './scope.js'
 import { planFor, summarizePlan } from './plans.js'
 import { Store } from './store.js'
@@ -34,6 +34,7 @@ export class Butler {
   readonly #guard: Guard
   readonly #jobs = new Map<string, Job>()
   readonly #active = new Set<Promise<unknown>>()
+  readonly #confirmations = new Map<string, { owner: string; root: string; digest: string; expires: number }>()
   readonly #aiRequests = new Map<AbortController, string>()
   readonly #backupTimer: ReturnType<typeof setInterval>
   #closed = false
@@ -57,6 +58,7 @@ export class Butler {
   }
 
   expireOwner(id: string) {
+    for (const [key, grant] of this.#confirmations) if (grant.owner === id) this.#confirmations.delete(key)
     if (!this.#closed) this.#store.expireOwner(id)
   }
 
@@ -145,6 +147,7 @@ export class Butler {
   }
 
   #abortAI(rootId?: string) {
+    for (const [key, grant] of this.#confirmations) if (!rootId || grant.root === rootId) this.#confirmations.delete(key)
     for (const [controller, id] of this.#aiRequests) {
       if (!rootId || rootId === id) controller.abort(new ButlerError('SFB_AI_PRIVACY', '模型数据授权已变化，已停止请求。'))
     }
@@ -487,49 +490,117 @@ export class Butler {
     return { total: files.length, failed: model ? undefined : scan.failed, counts, files: page }
   }
 
-  aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel = 0, signal?: AbortSignal) {
-    return this.#track(this.#aiSuggestion(scanId, fileId, level, signal))
-  }
-
-  async #aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel, signal?: AbortSignal) {
-    if (!this.config.enableAI) throw new ButlerError('SFB_AI_DISABLED', 'AI 仅在配置启用并逐次同意后可用。')
-    const { root } = this.#readyScan(scanId, false)
+  #candidate(scanId: string, fileId: string, level: PrivacyLevel) {
+    if (!this.config.enableAI) throw new ButlerError('SFB_AI_DISABLED', 'AI 未启用，可使用离线规则。')
+    const { root, scan } = this.#readyScan(scanId, false)
     if (![1, 2, 3].includes(level) || level > privacy(root)) {
       throw new ButlerError('SFB_AI_PRIVACY', '请先为此目录授权该数据级别，并在发送前确认。')
     }
     const file = this.#store.file(scanId, fileId)
     if (!file) throw new ButlerError('SFB_SOURCE_NOT_FOUND', '未找到对应的扫描文件。')
-    const classification = file.classification
-    const custom = this.#store.rules().find((rule) => matches(file, rule))
-    const fallback = { category: custom?.action.category ?? classification?.category ?? '其他',
+    const rules = this.rules()
+    const custom = rules.find((rule) => matches(file, rule))
+    const local = { category: custom?.action.category ?? file.classification?.category ?? '其他',
       name: file.name, source: 'rules' as const }
+    const version = this.#store.visibility(true)
+    this.#guard.verify(root, file)
+    const endpoint = suggestionEndpoint(this.config.aiEndpoint)
+    const model = this.config.aiModel
     const key = process.env.SFB_AI_API_KEY
-    if (custom) return fallback
-    if (!key) throw new ButlerError('SFB_AI_UNAVAILABLE', 'AI 服务密钥尚未配置。', true)
+    if (!custom && !key) throw new ButlerError('SFB_AI_UNAVAILABLE', '尚未配置服务密钥，请使用离线预览。')
+    const hidden = this.#store.privateNames(root.path)(file.relativePath, file.identity)
+    const data: { title?: string; excerpt?: string; name?: string; relativePath?: string } = {}
+    if (!custom && level === 3) {
+      const meta = this.#guard.metadata(root, file, true)
+      if (meta.title) data.title = meta.title
+      if (meta.excerpt) data.excerpt = meta.excerpt
+    } else if (!custom && level === 2 && !hidden) {
+      data.name = file.name
+      data.relativePath = file.relativePath
+    }
+    this.#guard.verify(root, file)
+    const fields = { extension: file.extension, size: file.size, modifiedAt: file.modifiedAt, ...data }
+    const omitted = ['name', 'relativePath', 'title', 'excerpt'].filter((name) => !(name in data))
+    const ruleVersion = rulesRevision(rules)
+    const binding = digest([scan.id, scan.generation, file.id, file.fingerprint, root.id, root.revision, endpoint.href,
+      model, digest(key ?? ''), level, fields, version, ruleVersion])
+    const check = () => {
+      this.#unchanged(root)
+      if (this.#closed || this.#store.scan(scanId)?.generation !== scan.generation ||
+          !this.config.enableAI || process.env.SFB_AI_API_KEY !== key || this.config.aiModel !== model ||
+          suggestionEndpoint(this.config.aiEndpoint).href !== endpoint.href ||
+          this.#store.visibility(true) !== version || rulesRevision(this.rules()) !== ruleVersion) throw this.#staleAI()
+      this.#guard.verify(root, file)
+    }
+    return { binding, root, file, model, endpoint, data, fields, omitted, hidden, key, check, local, custom }
+  }
+
+  #staleAI() {
+    return new ButlerError('SFB_AI_PREVIEW_STALE', '发送许可已失效或字段已改变，请重新核对。')
+  }
+
+  aiPreview(owner: string, scanId: string, fileId: string, level: PrivacyLevel) {
+    if (!owner) throw this.#staleAI()
+    const candidate = this.#candidate(scanId, fileId, level)
+    candidate.check()
+    if (candidate.custom) return { local: candidate.local }
+    const token = randomUUID()
+    const expires = Date.now() + 60_000
+    for (const [id, item] of this.#confirmations) if (item.expires <= Date.now()) this.#confirmations.delete(id)
+    while (this.#confirmations.size >= 256) this.#confirmations.delete(this.#confirmations.keys().next().value!)
+    this.#confirmations.set(token, { owner, root: candidate.root.id, digest: candidate.binding, expires })
+    return { token, expires, host: candidate.endpoint.host, model: candidate.model, level,
+      fields: candidate.fields, omitted: candidate.omitted, protected: candidate.hidden }
+  }
+
+  aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel = 0, signal?: AbortSignal, owner = '', token = '') {
+    return this.#track(this.#aiSuggestion(scanId, fileId, level, signal, owner, token))
+  }
+
+  async #aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel, signal: AbortSignal | undefined, owner: string, token: string) {
+    const grant = this.#confirmations.get(token)
+    if (!grant || !owner || grant.owner !== owner || grant.expires <= Date.now()) {
+      const { root } = this.#readyScan(scanId, false)
+      if (!level || level > privacy(root)) throw new ButlerError('SFB_AI_PRIVACY', '目录没有授权此级别。')
+      throw this.#staleAI()
+    }
+    let candidate
+    try {
+      candidate = this.#candidate(scanId, fileId, level)
+    } catch (error) {
+      this.#confirmations.delete(token)
+      if (errorCode(error) === 'SFB_AI_PRIVACY' || errorCode(error) === 'SFB_ROOT_NOT_AUTHORIZED') throw error
+      throw this.#staleAI()
+    }
+    const { root, file, binding, check, data, key, endpoint, model, fields } = candidate
     const controller = new AbortController()
     const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     this.#aiRequests.set(controller, root.id)
+    const audit = { channel: 'web', level, fields: Object.keys(fields) }
+    let sent = false
     try {
-      // The request is initiated synchronously while directory permissions are
-      // serialized with other processes. Only the response is awaited later.
       const request = this.#store.transaction(() => {
-        this.#unchanged(root)
-        if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
-        this.#guard.verify(root, file)
-        const hidden = this.#store.privateNames(root.path)
-        const data: { title?: string; excerpt?: string; name?: string; relativePath?: string } =
-          level === 3 ? this.#guard.metadata(root, file, true)
-          : level === 2 && !hidden(file.relativePath, file.identity) ? { name: file.name, relativePath: file.relativePath } : {}
-        const { title, excerpt, name, relativePath } = data
-        return { pending: suggestWithAI(suggestionEndpoint(this.config.aiEndpoint), this.config.aiModel, key, file,
-          { title, excerpt, name, relativePath }, requestSignal) }
+        requestSignal.throwIfAborted()
+        check()
+        if (!key || grant !== this.#confirmations.get(token) || grant.digest !== binding || grant.expires <= Date.now()) throw this.#staleAI()
+        this.#confirmations.delete(token)
+        sent = true
+        const pending = suggestWithAI(endpoint, model, key, file, data, requestSignal)
+        void pending.catch(() => {})
+        return { pending }
       })
       const result = await request.pending
-      this.#unchanged(root)
-      this.#guard.verify(root, file)
-      if (!result) throw new ButlerError('SFB_AI_UNAVAILABLE', 'AI 服务未返回可用建议。离线预览仍可使用。', true)
+      requestSignal.throwIfAborted()
+      check()
+      if (!result) throw new ButlerError('SFB_AI_UNAVAILABLE', '请求可能已发送，未收到可用建议。可继续离线预览。')
+      this.log('info', 'suggestion', { ...audit, result: 'ok' })
       return result
+    } catch (error) {
+      this.log('warn', 'suggestion', { ...audit, result: sent ? 'unknown' : 'blocked', code: errorCode(error) })
+      if (sent && !(error instanceof ButlerError)) throw new ButlerError('SFB_AI_UNAVAILABLE', '请求可能已发送，已停止等待。')
+      throw error
     } finally {
+      this.#confirmations.delete(token)
       this.#aiRequests.delete(controller)
     }
   }

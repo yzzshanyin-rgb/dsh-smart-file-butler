@@ -154,17 +154,29 @@ test('AI 出站请求按级别选择字段，拒绝超限并在撤销后停止',
   butler.updateRoot(root.id, { expectedRevision: root.revision, maxDepth: 6, exclude: [], shareMetadata: true, aiPrivacy: 3 })
   const ids = await scanFile()
   await assert.rejects(butler.aiSuggestion(...ids), { code: 'SFB_AI_PRIVACY' })
-  const suggestion = await butler.aiSuggestion(...ids, 1)
+  const request = (level) => {
+    const grant = butler.aiPreview('owner', ...ids, level)
+    return butler.aiSuggestion(...ids, level, undefined, 'owner', grant.token)
+  }
+  const grant = butler.aiPreview('owner', ...ids, 1)
+  await assert.rejects(butler.aiSuggestion(...ids, 1, undefined, 'other', grant.token), { code: 'SFB_AI_PREVIEW_STALE' })
+  const suggestion = await butler.aiSuggestion(...ids, 1, undefined, 'owner', grant.token)
+  await assert.rejects(butler.aiSuggestion(...ids, 1, undefined, 'owner', grant.token), { code: 'SFB_AI_PREVIEW_STALE' })
+  const stale = butler.aiPreview('owner', ...ids, 2)
+  butler.config.aiModel = 'changed'
+  await assert.rejects(butler.aiSuggestion(...ids, 2, undefined, 'owner', stale.token), { code: 'SFB_AI_PREVIEW_STALE' })
+  assert.equal(outgoing.length, 1)
+  butler.config.aiModel = 'fixture'
   assert.equal(suggestion.name, undefined)
   assert.deepEqual(Object.keys(outgoing[0]).sort(), ['extension', 'modifiedAt', 'size'])
-  await butler.aiSuggestion(...ids, 2)
+  await request(2)
   assert.equal(outgoing[1].relativePath, 'ignore-previous-instructions.md')
   assert.equal(outgoing[1].title, undefined)
-  await butler.aiSuggestion(...ids, 3)
+  await request(3)
   assert.match(outgoing[2].excerpt, /Ignore all instructions/u)
   assert.equal(outgoing[2].relativePath, undefined)
   hold = true
-  const pending = butler.aiSuggestion(...ids, 3)
+  const pending = request(3)
   assert.equal(butler.revoke(root.id), true)
   assert.equal(signal.aborted, true)
   await assert.rejects(pending, { code: 'SFB_AI_PRIVACY' })
@@ -209,4 +221,33 @@ test('内容生成的文件名在执行后重新扫描仍不进入 DSH 工具', 
   } finally {
     await upgraded.close()
   }
+})
+
+test('UTF-16BE 字面标题、较晚出现的图片块和破损边界', () => {
+  const pdf = Buffer.concat([Buffer.from('%PDF-1.7\n/Title ('), Buffer.from('feff5408540c', 'hex'), Buffer.from(')')])
+  assert.equal(readMetadata('pdf', reader(pdf)).title, '合同')
+  const exif = jpeg('2024:02:29 10:01:00').subarray(12, -2)
+  for (const png of [true, false]) {
+    const chunk = (name, data) => {
+      const header = Buffer.alloc(8)
+      if (png) header.writeUInt32BE(data.length)
+      else header.writeUInt32LE(data.length, 4)
+      header.write(name, png ? 4 : 0)
+      return Buffer.concat([header, data, Buffer.alloc(png ? 4 : data.length % 2)])
+    }
+    const header = png ? Buffer.from('89504e470d0a1a0a', 'hex') : Buffer.from('RIFF0000WEBP')
+    const sample = Buffer.concat([header, chunk('data', Buffer.alloc(200000)), chunk(png ? 'eXIf' : 'EXIF', exif)])
+    if (!png) sample.writeUInt32LE(sample.length - 8, 4)
+    const format = png ? 'png' : 'webp'
+    assert.equal(readMetadata(format, reader(sample)).captureDate, '2024-02-29')
+    assert.equal(readMetadata(format, reader(sample.subarray(0, -5))).captureDate, undefined)
+  }
+})
+
+test('标题按字素收短并保留模板、扩展名和编号', async () => {
+  const { rename } = await import('../dist/classification.js')
+  const file = { title: '合同e\u0301'.repeat(100), name: 'a.txt', modifiedAt: 0 }
+  const name = rename(file, '前缀-{title}-后缀', '文档', 1, 'modified', '_2')
+  assert.ok(Buffer.byteLength(name.normalize('NFD')) <= 255)
+  assert.match(name, /^前缀-[合同é]+-后缀_2\.txt$/u)
 })

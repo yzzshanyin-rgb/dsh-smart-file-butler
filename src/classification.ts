@@ -210,7 +210,7 @@ export function documentDate(title: string | undefined) {
   return exact.size === 1 ? [...exact][0] : [...years][0]
 }
 
-export function rename(file: FileRecord, template: string, category: Category, index: number, dateSource: 'modified' | 'capture' | 'document' = 'modified') {
+export function rename(file: FileRecord, template: string, category: Category, index: number, dateSource: 'modified' | 'capture' | 'document' = 'modified', suffix = '', budget = 255) {
   const extension = extname(file.name)
   const date = dateValue(file, dateSource)
   checkDate(template, date, dateSource)
@@ -222,12 +222,25 @@ export function rename(file: FileRecord, template: string, category: Category, i
   if (template.includes('{title}') && !file.title) {
     throw new ButlerError('SFB_TITLE_UNAVAILABLE', '文档标题未提取，已保留原名称。')
   }
-  let result = template.replace(/\{([a-z]+)\}/gu, (_, key: string) => variables[key] ?? '')
-  result = result.normalize('NFC').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/gu, '_').replace(/[. ]+$/u, '')
-  if (!result) throw new ButlerError('SFB_INVALID_TEMPLATE', '重命名结果为空。')
-  if (!template.includes('{ext}') && extension && !result.toLowerCase().endsWith(extension.toLowerCase())) {
-    result += extension
+  const render = () => {
+    let name = template.replace(/\{([a-z]+)\}/gu, (_, key: string) => variables[key] ?? '')
+    name = name.normalize('NFC').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/gu, '_').replace(/[. ]+$/u, '')
+    if (!name) throw new ButlerError('SFB_INVALID_TEMPLATE', '重命名结果为空。')
+    if (!template.includes('{ext}') && extension && !name.toLowerCase().endsWith(extension.toLowerCase())) name += extension
+    const ext = extname(name)
+    return name.slice(0, name.length - ext.length) + suffix + ext
   }
+  let result = render()
+  const fits = () => Buffer.byteLength(result.normalize('NFD')) <= budget
+  if (!fits() && template.includes('{title}')) {
+    const segments = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(variables.title!)]
+    while (!fits() && segments.length > 1) {
+      segments.pop()
+      variables.title = segments.map(({ segment }) => segment).join('')
+      result = render()
+    }
+  }
+  if (!fits()) throw new ButlerError('SFB_INVALID_TARGET', '名称超过安全字节上限，请缩短固定文本。')
   parts(result, true)
   return result
 }

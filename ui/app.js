@@ -335,6 +335,30 @@ async function scans(forDuplicates = false) {
   return content
 }
 
+const aiLabels = { extension: '扩展名', size: '大小', modifiedAt: '修改时间', title: '标题', excerpt: '正文片段',
+  name: '文件名', relativePath: '相对路径' }
+
+async function reviewAI(ids, level, signal, previous = []) {
+  const preview = await api('ai-preview', { ...ids, level }, signal)
+  if (preview.local) return preview.local
+  const names = Object.keys(preview.fields)
+  const label = (keys) => keys.map((key) => aiLabels[key]).join('、') || '无'
+  const values = add(el('details'), el('summary', '在本机查看实际内容'), table(['字段', '待发送值'],
+    Object.entries(preview.fields).map(([name, value]) => [aiLabels[name], value])))
+  const selection = await choose('确认本次 AI 建议', add(el('div'),
+    el('p', `接收方 · ${preview.host} / ${preview.model}`),
+    el('p', `实际发送 · ${label(names)}`), values,
+    el('p', `本次省略 · ${label(preview.omitted)}${preview.protected ? '（路径受保护）' : ''}`),
+    previous.length && el('p', `新增 · ${label(names.filter((name) => !previous.includes(name)))}。去除 · ${label(previous.filter((name) => !names.includes(name)))}`),
+    el('p', '片段可能包含敏感信息。发送后无法撤回。')),
+    [['cancel', '取消'], ['offline', '使用离线规则'], ...(level > 1 ? [['1', '仅本次使用基础字段']] : []),
+      ...(level === 3 && !preview.protected ? [['2', '允许加入路径并重新核对']] : []), ['send', '确认本次发送']])
+  if (selection === '1' || selection === '2') return reviewAI(ids, Number(selection), signal, names)
+  if (selection === 'offline') return { source: 'rules' }
+  if (selection !== 'send') return
+  return api('ai', { ...ids, level, token: preview.token }, signal)
+}
+
 async function planView() {
   const { plans, scans } = await api('overview', { rootId: state.root })
   const picked = select([['', '选择已有预览'], ...plans.map((plan) => [plan.id, `${date(plan.createdAt)} · ${plan.operationCount} 项`])], state.plan)
@@ -406,15 +430,15 @@ async function planView() {
     const cancelAI = button('取消 AI 建议', () => activeAI?.abort())
     cancelAI.hidden = true
     const ai = state.ai && level > 0 && !plan.undoBatchId && button('AI 建议', async () => {
-      const fields = ['类型、大小和修改时间', '类型、大小、修改时间及获许可的文件名和相对路径',
-        '类型、大小、修改时间及标题或至多 800 个字符的内容片段'][level - 1]
-      if (!confirm(`将此文件的${fields}发送至 ${state.ai.host}（${state.ai.model}）？\n已发送的数据无法由插件撤回。`)) return
+      const before = target.value
       activeAI = new AbortController()
-      progress.textContent = `等待 ${state.ai.host} 返回建议（L${level}）…`
+      requests.add(activeAI)
+      progress.textContent = '正在核对发送字段与接收方…'
       cancelAI.hidden = false
       let suggestion
       try {
-        suggestion = await api('ai', { scanId: plan.scanId, fileId: item.fileId, level }, activeAI.signal)
+        suggestion = await reviewAI({ scanId: plan.scanId, fileId: item.fileId }, level, activeAI.signal)
+        if (!suggestion || activeAI.signal.aborted || !target.isConnected || draft?.baseDigest !== plan.digest) return
       } catch (error) {
         if (activeAI.signal.aborted) {
           notify('已取消 AI 请求。已发送的数据无法撤回。')
@@ -422,16 +446,21 @@ async function planView() {
         }
         throw error
       } finally {
+        requests.delete(activeAI)
         activeAI = undefined
         progress.textContent = ''
         cancelAI.hidden = true
       }
-      if (suggestion.source !== 'ai') { notify('已使用离线规则建议。'); return }
+      if (suggestion.source !== 'ai') { notify(`使用本地规则 · ${suggestion.category ?? item.reason}`); return }
       const current = target.value || item.source
       const slash = current.lastIndexOf('/')
       const folder = suggestion.category && suggestion.category !== '其他' ? suggestion.category :
         slash < 0 ? '' : current.slice(0, slash)
       const name = suggestion.name || current.slice(slash + 1)
+      if (dirty.has(item.id) || target.value !== before) {
+        progress.textContent = `建议仅供对比 · ${folder ? folder + '/' : ''}${name}`
+        return
+      }
       target.value = folder ? `${folder}/${name}` : name
       privateName = true
       check.control.checked = true

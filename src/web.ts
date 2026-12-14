@@ -241,7 +241,9 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'scan-status': return butler.status(uid(args.scanId), false, offset, limit)
     case 'classify': return butler.classifications(uid(args.scanId), offset, limit, false,
       args.mode === 'content' ? 'content' : 'rules')
-    case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel, signal)
+    case 'ai-preview': return butler.aiPreview(owner.id, uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel)
+    case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel, signal,
+      owner.id, optional(args.token) ?? '')
     case 'duplicates': {
       return butler.duplicates(uid(args.scanId), integer(args.minSize, 0, Number.MAX_SAFE_INTEGER), limit)
     }

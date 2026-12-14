@@ -69,10 +69,13 @@ function pdfString(value: string) {
     }
     return content.toString('latin1')
   }
-  return value.slice(1, -1).replace(/\\([0-7]{1,3}|.)/gu, (_, escape: string) => {
+  const literal = value.slice(1, -1).replace(/\\([0-7]{1,3}|.)/gu, (_, escape: string) => {
     if (/^[0-7]/u.test(escape)) return String.fromCharCode(parseInt(escape, 8))
     return ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' } as Record<string, string>)[escape] ?? escape
   })
+  const bytes = Buffer.from(literal, 'latin1')
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return bytes.length % 2 ? undefined : bytes.subarray(2).swap16().toString('utf16le')
+  return literal
 }
 
 function exifCalendar(text: string) {
@@ -124,29 +127,38 @@ function imageCaptureDate(buffer: Buffer) {
       at += length + 2
     }
   }
-  if (buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
-    for (let at = 8; at + 12 <= buffer.length;) {
-      const end = at + 12 + buffer.readUInt32BE(at)
-      if (end > buffer.length) break
-      if (buffer.toString('ascii', at + 4, at + 8) === 'eXIf') return tiffCaptureDate(buffer.subarray(at + 8, end - 4))
-      at = end
+}
+
+// Seek over compressed image data. Only chunk headers and one bounded
+// uncompressed TIFF block are read, including when EXIF occurs late.
+function chunkDate(reader: Reader, png: boolean) {
+  const header = reader.read(0, 12)
+  if (header.length < 12) return
+  if (png ? !header.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) :
+      header.toString('ascii', 0, 4) !== 'RIFF' || header.toString('ascii', 8, 12) !== 'WEBP') return
+  const end = png ? reader.size : header.readUInt32LE(4) + 8
+  if (end > reader.size) return
+  let at = png ? 8 : 12
+  for (let i = 0; i < 512 && at + 8 <= end && at < 256 * 1024 * 1024; i++) {
+    const chunk = reader.read(at, 8)
+    if (chunk.length !== 8) return
+    const length = png ? chunk.readUInt32BE() : chunk.readUInt32LE(4)
+    const name = png ? chunk.toString('latin1', 4) : chunk.toString('latin1', 0, 4)
+    const next = at + 8 + length + (png ? 4 : length % 2)
+    if (next > end || name === 'IEND') return
+    if (name === (png ? 'eXIf' : 'EXIF')) {
+      if (length > LIMIT) return
+      const data = reader.read(at + 8, length)
+      if (data.length !== length) return
+      return tiffCaptureDate(data.toString('latin1', 0, 6) === 'Exif\0\0' ? data.subarray(6) : data)
     }
-  }
-  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
-    for (let at = 12; at + 8 <= buffer.length;) {
-      const length = buffer.readUInt32LE(at + 4)
-      if (at + 8 + length > buffer.length) break
-      if (buffer.toString('ascii', at, at + 4) === 'EXIF') {
-        const offset = buffer.toString('latin1', at + 8, at + 14) === 'Exif\0\0' ? 14 : 8
-        return tiffCaptureDate(buffer.subarray(at + offset, at + 8 + length))
-      }
-      at += 8 + length + (length % 2)
-    }
+    at = next
   }
 }
 
 export function readMetadata(extension: string, reader: Reader, excerpt = false): Metadata {
-  if (['jpg', 'jpeg', 'png', 'webp', 'tif', 'tiff'].includes(extension)) {
+  if (extension === 'png' || extension === 'webp') return { captureDate: chunkDate(reader, extension === 'png') }
+  if (['jpg', 'jpeg', 'tif', 'tiff'].includes(extension)) {
     const prefix = reader.read(0, LIMIT)
     return { captureDate: ['tif', 'tiff'].includes(extension) ? tiffCaptureDate(prefix) : imageCaptureDate(prefix) }
   }
