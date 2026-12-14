@@ -37,6 +37,7 @@ interface Session {
   id: string
   nonce: string
   expiresAt: number
+  controller: AbortController
   report?: { ticket: string; batchId: string; expiresAt: number }
 }
 
@@ -51,6 +52,13 @@ const defaultHeaders = {
 }
 
 const errorAdvice: Record<string, [string, string]> = {
+  SFB_BUSY: ['busy', '请稍后查询状态，避免重复确认。'],
+  SFB_ROOT_STALE: ['permission', '重新核对最新权限，只能重新套用扫描设置。'],
+  SFB_RULES_STALE: ['rules', '请核对当前全局规则和草稿。'],
+  SFB_SCOPE_CHANGED: ['preview', '重新查找并确认本次范围。'],
+  SFB_RECOVERY_STALE: ['recovery', '重新查看原批次和待核实项。'],
+  SFB_AI_PREVIEW_STALE: ['privacy', '请重新核对接收方和发送字段。'],
+  SFB_PARENT_CHANGED: ['preview', '重新核对父目录和目标。'],
   SFB_PERMISSION_DENIED: ['permission', '检查目录及 macOS 的文件访问权限。'],
   SFB_READ_ONLY_ROOT: ['permission', '在目录与规则中检查写入授权。'],
   SFB_ROOT_NOT_AUTHORIZED: ['permission', '检查目录是否仍存在，以及授权是否有效。'],
@@ -85,12 +93,15 @@ function loopback(host: string) {
 }
 
 function browserSource(req: IncomingMessage, server: WebServer) {
-  return loopback(new URL(server.getOrigin()).hostname) &&
+  const host = req.headers.host
+  if (!host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/u.test(host)) return false
+  try { return loopback(new URL(server.getOrigin()).hostname) &&
     typeof req.socket.remoteAddress === 'string' && loopback(req.socket.remoteAddress) &&
     typeof req.headers.host === 'string' &&
     loopback(new URL(`http://${req.headers.host}`).hostname) &&
     !req.headers.forwarded && !req.headers['x-forwarded-for'] && !req.headers['x-forwarded-host'] &&
     req.headers['sec-fetch-site'] !== 'cross-site'
+  } catch { return false }
 }
 
 function browserPost(req: IncomingMessage, server: WebServer) {
@@ -241,6 +252,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'plan-discard': return butler.operations.discard(uid(args.planId), string(args.digest, 64))
     case 'plan-select': return planPage(butler.operations.selectAll(uid(args.planId), string(args.digest, 64), boolean(args.selected)))
     case 'approve': return butler.operations.approve(uid(args.planId), string(args.digest, 64), owner.id)
+    case 'receipt': return butler.operations.receipt(uid(args.planId), string(args.digest, 64), string(args.token, 80), owner.id)
     case 'execute': return butler.operations.start(uid(args.planId), string(args.digest, 64), string(args.token, 80), owner.id)
     case 'history': return butler.history(offset, limit, args.rootId === undefined ? undefined : uid(args.rootId))
     case 'batch': return butler.batch(uid(args.batchId), offset, limit)
@@ -280,10 +292,19 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
   ctx.inject(['webServer', 'connection'], (scope) => {
     const { webServer: server, connection } = scope as Context & { webServer: WebServer; connection: Connection }
     const sessions = new Map<string, Session>()
+    const expire = (key: string) => {
+      const session = sessions.get(key)
+      if (!session) return
+      sessions.delete(key)
+      session.controller.abort()
+      delete session.report
+      if (service instanceof Butler) service.expireOwner(session.id)
+    }
+    let lastPeer = connection.browserPeer
     const pruneSessions = () => {
       const now = Date.now()
       for (const [key, session] of sessions) {
-        if (session.expiresAt <= now) sessions.delete(key)
+        if (session.expiresAt <= now) expire(key)
         else if (session.report && session.report.expiresAt <= now) delete session.report
       }
     }
@@ -292,31 +313,41 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       sessions.set(browser, session)
     }
     scope.effect(() => {
-      const timer = setInterval(pruneSessions, 300_000).unref()
-      return () => { clearInterval(timer); sessions.clear() }
+      const timer = setInterval(pruneSessions, 10_000).unref()
+      return () => { clearInterval(timer); for (const key of sessions.keys()) expire(key) }
     })
     const register = (path: string, handler: (req: IncomingMessage, res: ServerResponse, browser: string) => void | Promise<void>) =>
       scope.effect(() => server.register({
         kind: 'exact', path,
         async handler(req, res) {
           try {
+            if (!browserSource(req, server)) throw new ButlerError('SFB_FORBIDDEN', '来源或地址无效。')
+            const browser = createHash('sha256').update(req.headers.cookie ?? '').digest('hex')
             const admission = connection.admit(req)
+            if (lastPeer !== connection.browserPeer) {
+              for (const key of sessions.keys()) expire(key)
+              lastPeer = connection.browserPeer
+            }
             if ('rejection' in admission) {
-              return json(res, admission.rejection, { error: { code: 'SFB_FORBIDDEN', message: '请先在本机浏览器登录 DSH。' } })
+              expire(browser)
+              throw new ButlerError('SFB_FORBIDDEN', '请先在本机浏览器登录 DSH。')
             }
             const { peer } = admission
-            if (peer !== connection.browserPeer || peer.principal.kind !== 'owner' ||
-                !req.headers.cookie || !browserSource(req, server)) {
-              return json(res, 403, { error: { code: 'SFB_FORBIDDEN', message: '此界面仅供本机 DSH 所有者访问。' } })
+            if (peer !== connection.browserPeer || peer.principal.kind !== 'owner' || !req.headers.cookie) {
+              expire(browser)
+              throw new ButlerError('SFB_FORBIDDEN', '此界面仅供本机 DSH 所有者访问。')
             }
-            const browser = createHash('sha256').update(req.headers.cookie).digest('hex')
             await handler(req, res, browser)
           } catch (error) {
             if (res.headersSent || res.destroyed) return
             const failure = stateFailure(error) ?? error
             const code = errorCode(failure)
-            const [category, hint] = errorAdvice[code] ?? ['request', undefined]
-            json(res, failure instanceof ButlerError ? 400 : 500, {
+            const [category, hint] = errorAdvice[code] ?? ['request', '请检查操作条件。']
+            const status = code === 'SFB_BUSY' ? 503 :
+              ['SFB_FORBIDDEN', 'SFB_ROOT_NOT_AUTHORIZED', 'SFB_READ_ONLY_ROOT', 'SFB_AI_PRIVACY', 'SFB_APPROVAL_REQUIRED'].includes(code) ? 403 :
+              /_STALE$|_SCOPE_CHANGED$|_PLAN_MISMATCH$/u.test(code) ? 409 :
+              failure instanceof ButlerError && !code.startsWith('SFB_STATE_') ? 400 : 500
+            json(res, status, {
               error: { code, category, hint, retryable: failure instanceof ButlerError && failure.retryable,
                 message: failure instanceof ButlerError ? failure.message : '处理文件管家请求失败。' },
             })
@@ -333,9 +364,9 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       if (req.method !== 'GET') return send(res, 405, 'text/plain', '')
       const existing = sessions.get(browser)
       const session = existing && existing.expiresAt > Date.now() ? existing :
-        { id: randomUUID(), nonce: randomBytes(32).toString('base64url'), expiresAt: Date.now() + 8 * 3_600_000 }
+        { controller: new AbortController(), id: randomUUID(), nonce: randomBytes(32).toString('base64url'), expiresAt: Date.now() + 8 * 3_600_000 }
       pruneSessions()
-      if (sessions.size >= 128 && !sessions.has(browser)) sessions.delete(sessions.keys().next().value!)
+      if (sessions.size >= 128 && !sessions.has(browser)) expire(sessions.keys().next().value!)
       touchSession(browser, session)
       send(res, 200, 'text/html; charset=utf-8', html.replace('SFB_BROWSER_NONCE', session.nonce))
     })
@@ -351,8 +382,8 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const session = sessions.get(browser)
       if (!session || session.expiresAt <= Date.now() ||
           req.headers['x-sfb-nonce'] !== session.nonce || !browserPost(req, server)) {
-        json(res, 403, { error: { code: 'SFB_FORBIDDEN', message: '浏览器会话无效，请刷新文件管家页面。' } })
-        return
+        if (session && session.expiresAt <= Date.now()) expire(browser)
+        throw new ButlerError('SFB_FORBIDDEN', '浏览器会话已变化，请刷新页面并重新审阅。')
       }
       touchSession(browser, session)
       const controller = new AbortController()
@@ -362,7 +393,12 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       res.once('close', disconnect)
       try {
         const args = await body(req)
-        const data = service instanceof Butler ? await dispatch(service, args, session, controller.signal) : dispatchDiagnostics(service, args)
+        if (sessions.get(browser) !== session || session.expiresAt <= Date.now() || 'rejection' in connection.admit(req)) {
+          expire(browser)
+          throw new ButlerError('SFB_FORBIDDEN', '会话已过期，请刷新后重新审阅。')
+        }
+        const data = service instanceof Butler ? await dispatch(service, args, session,
+          AbortSignal.any([controller.signal, session.controller.signal])) : dispatchDiagnostics(service, args)
         if (!res.destroyed) json(res, 200, { data })
       } finally {
         res.off('close', disconnect)
@@ -375,7 +411,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const ticket = new URL(req.url ?? '', server.getOrigin()).searchParams.get('ticket')
       if (!session || session.expiresAt <= Date.now() || !grant || grant.expiresAt <= Date.now() ||
           req.headers['sec-fetch-site'] !== 'same-origin' || ticket !== grant.ticket) {
-        return json(res, 403, { error: { code: 'SFB_FORBIDDEN', message: '报告链接已失效，请重新导出。' } })
+        throw new ButlerError('SFB_FORBIDDEN', '报告链接已失效，请重新导出。')
       }
       delete session.report
       touchSession(browser, session)

@@ -128,3 +128,15 @@ test('WAL 一致性备份恢复规则、索引与历史，保留原数据库且�
     await restored.close()
   }
 })
+
+test('升级锁争用返回暂忙，不触发损坏恢复', async (t) => {
+  const stateDir = await mkdtemp(join(resolvedPath, '.sfb-test-lock-'))
+  const { closeSync } = await import('node:fs')
+  const lock = new Guard(stateDir).lock(join(stateDir, 'migration.lock'))
+  t.after(() => rm(stateDir, { recursive: true, force: true }))
+  try {
+    assert.throws(() => new Butler(settings({ stateDir })), { code: 'SFB_BUSY', retryable: true })
+    assert.deepEqual(listBackups(stateDir), [])
+  } finally { closeSync(lock) }
+  await new Butler(settings({ stateDir })).close()
+})

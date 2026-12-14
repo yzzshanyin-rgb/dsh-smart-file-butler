@@ -17,7 +17,14 @@ export class Store {
     if (lock === undefined) throw new ButlerError('SFB_BUSY', '正在恢复数据库，请稍后重试。', true)
     this.#lock = lock
     let db: DatabaseSync | undefined
+    let upgradeLock: number | undefined
     try {
+      const deadline = Date.now() + 1500
+      const wait = new Int32Array(new SharedArrayBuffer(4))
+      while ((upgradeLock = guard.lock(join(path, 'migration.lock'))) === undefined) {
+        if (Date.now() >= deadline) throw new ButlerError('SFB_BUSY', '另一个窗口正在升级，请稍后重试。', true)
+        Atomics.wait(wait, 0, 0, 30)
+      }
       const { file, restored } = stateDatabase(path)
       this.#databaseDir = dirname(file)
       this.restored = restored
@@ -43,6 +50,7 @@ export class Store {
             if (current < 3) this.#createPrivacySchema()
           })
         } catch (error) {
+          if (error instanceof ButlerError && error.code === 'SFB_BUSY') throw error
           throw stateFailure(error) ?? new ButlerError('SFB_STATE_MIGRATION', '数据库升级未完成。请检查可用空间或选择备份恢复。')
         }
       }
@@ -50,6 +58,8 @@ export class Store {
     } catch (error) {
       try { db?.close() } finally { closeSync(lock) }
       throw stateFailure(error) ?? error
+    } finally {
+      if (upgradeLock !== undefined) closeSync(upgradeLock)
     }
   }
 
@@ -213,6 +223,10 @@ export class Store {
     this.#db.prepare('DELETE FROM approvals WHERE expires_at<?').run(approval.createdAt)
     this.#db.prepare('INSERT INTO approvals VALUES (?, ?, ?, NULL, ?)')
       .run(approval.tokenHash, approval.planId, approval.expiresAt, JSON.stringify(approval))
+  }
+
+  expireOwner(ownerId: string) {
+    this.#db.prepare("DELETE FROM approvals WHERE json_extract(data,'$.ownerId')=?").run(ownerId)
   }
 
   approval(hash: string) {

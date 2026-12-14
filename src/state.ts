@@ -127,6 +127,7 @@ function verifyBackup(file: string) {
 export function createBackup(db: DatabaseSync, path: string, kind: 'daily' | 'migration') {
   const dir = backupDirectory(path)
   const temp = mkdtempSync(join(dir, '.snapshot-'))
+  const original = privatePath(temp, true)
   const snapshot = join(temp, dbName)
   const name = `${kind}-${Date.now()}-${randomUUID()}.sqlite3`
   try {
@@ -140,10 +141,20 @@ export function createBackup(db: DatabaseSync, path: string, kind: 'daily' | 'mi
     for (const item of older.slice(kind === 'daily' ? 4 : 1)) unlinkSync(join(dir, item.name))
     return name
   } finally {
-    try { unlinkSync(snapshot) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    try {
+      privatePath(dir, true)
+      const current = privatePath(temp, true)
+      if (current.dev !== original.dev || current.ino !== original.ino) throw new Error('snapshot directory changed')
+      for (const file of readdirSync(temp)) {
+        if (![dbName, dbName + '-journal', dbName + '-wal', dbName + '-shm'].includes(file)) continue
+        const item = join(temp, file)
+        const info = lstatSync(item)
+        if (info.isFile() && info.nlink === 1 && (!process.getuid || info.uid === process.getuid())) unlinkSync(item)
+      }
+      rmdirSync(temp)
+    } catch {
+      process.emitWarning('无法清理此次备份临时目录，请检查备份区。', { code: 'SFB_BACKUP_CLEANUP' })
     }
-    rmdirSync(temp)
   }
 }
 
@@ -210,5 +221,6 @@ function verifiedBackup(path: string, name: string) {
 export function stateFailure(error: unknown) {
   if (error instanceof ButlerError && ['SFB_STATE_CORRUPT', 'SFB_STATE_VERSION', 'SFB_STATE_MIGRATION'].includes(error.code)) return error
   const code = (error as { errcode?: number })?.errcode ?? 0
+  if ([5, 6].includes(code & 255)) return new ButlerError('SFB_BUSY', '数据库正在使用，请稍后重试。', true)
   if ([11, 26].includes(code & 255)) return new ButlerError('SFB_STATE_CORRUPT', 'SQLite 数据库已损坏，请选择备份恢复。')
 }

@@ -54,6 +54,10 @@ export class Butler {
     this.#backupTimer.unref()
   }
 
+  expireOwner(id: string) {
+    if (!this.#closed) this.#store.expireOwner(id)
+  }
+
   database() {
     return { restored: this.#store.restored, backups: listBackups(this.#store.path) }
   }
