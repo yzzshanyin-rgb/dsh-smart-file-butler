@@ -63,6 +63,8 @@ export interface FileRecord {
 export type ScanStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
 
 export interface Scan {
+  generation?: string
+  invalidated?: boolean
   id: string
   rootId: string
   status: ScanStatus
@@ -103,6 +105,9 @@ export interface Rule {
 }
 
 export interface PlanOptions {
+  scope?: import('./scope.js').Scope
+  filters?: import('./scope.js').Filters
+  confirmPartial?: boolean
   mode?: 'category' | 'rename' | 'combined'
   classificationMode?: 'rules' | 'content'
   dateSource?: 'modified' | 'capture' | 'document'
@@ -132,6 +137,10 @@ export interface Operation {
 }
 
 export interface Plan {
+  scope?: import('./scope.js').Scope
+  options?: PlanOptions
+  rootRevision?: string
+  retryBatchId?: string
   id: string
   scanId: string
   rootId: string

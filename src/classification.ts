@@ -97,8 +97,8 @@ const ruleSchema = Schema.object({
     excludeKeywords: Schema.array(Schema.string()).max(100),
     minSize: Schema.natural(),
     maxSize: Schema.natural(),
-    modifiedAfter: Schema.natural(),
-    modifiedBefore: Schema.natural(),
+    modifiedAfter: Schema.number(),
+    modifiedBefore: Schema.number(),
     mimeType: Schema.string(),
     category: categories,
   }).required(),
@@ -114,21 +114,31 @@ export function validateRules(input: unknown): Rule[] {
   if (!Array.isArray(input) || input.length > 100) {
     throw new ButlerError('SFB_INVALID_RULE', '规则需要是最多 100 项的数组。')
   }
-  const rules = input.map((item) => ruleSchema(item))
+  const rules = input.map((item) => {
+    try { return ruleSchema(item) } catch { throw new ButlerError('SFB_INVALID_RULE', '请检查规则字段和数据类型。') }
+  })
   const ids = new Set<string>()
   for (const rule of rules) {
     if (!rule.id.trim() || !rule.name.trim() || !Number.isSafeInteger(rule.priority) || ids.has(rule.id)) {
       throw new ButlerError('SFB_INVALID_RULE', '规则需要唯一 ID、名称和整数优先级。')
     }
     ids.add(rule.id)
-    if (rule.action.directory !== undefined) validateDirectoryTemplate(rule.action.directory)
-    if (rule.when.under !== undefined) parts(rule.when.under)
-    if (rule.action.rename !== undefined) validateTemplate(rule.action.rename)
+    if ([rule.when.modifiedAfter, rule.when.modifiedBefore].some((v) => v !== undefined && !Number.isSafeInteger(v))) {
+      throw new ButlerError('SFB_INVALID_RULE', '修改时间应为整数毫秒。')
+    }
+    try {
+      if (rule.action.directory !== undefined) validateDirectoryTemplate(rule.action.directory)
+      if (rule.when.under !== undefined) parts(rule.when.under)
+      if (rule.action.rename !== undefined) validateTemplate(rule.action.rename)
+    } catch (error) {
+      if (error instanceof ButlerError) throw new ButlerError('SFB_INVALID_RULE', error.message)
+      throw error
+    }
     if (Object.values(rule.action).every((value) => value === undefined || value === false)) {
       throw new ButlerError('SFB_INVALID_RULE', '规则需要至少一个动作。')
     }
     if ((rule.when.minSize ?? 0) > (rule.when.maxSize ?? Infinity) ||
-      (rule.when.modifiedAfter ?? 0) > (rule.when.modifiedBefore ?? Infinity)) {
+      (rule.when.modifiedAfter ?? -Infinity) > (rule.when.modifiedBefore ?? Infinity)) {
       throw new ButlerError('SFB_INVALID_RULE', '规则的范围起点必须小于或等于终点。')
     }
   }
@@ -145,7 +155,7 @@ export function matches(file: FileRecord, rule: Rule) {
     (!when.keywords?.length || when.keywords.some((value) => name.includes(value.toLowerCase()))) &&
     (!when.excludeKeywords?.some((value) => name.includes(value.toLowerCase()))) &&
     file.size >= (when.minSize ?? 0) && file.size <= (when.maxSize ?? Infinity) &&
-    file.modifiedAt >= (when.modifiedAfter ?? 0) && file.modifiedAt <= (when.modifiedBefore ?? Infinity) &&
+    file.modifiedAt >= (when.modifiedAfter ?? -Infinity) && file.modifiedAt <= (when.modifiedBefore ?? Infinity) &&
     (!when.mimeType || when.mimeType === file.classification?.mimeType) &&
     (!when.category || when.category === file.classification?.category)
 }

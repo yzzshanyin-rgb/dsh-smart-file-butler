@@ -21,7 +21,8 @@ const help = `智能本地文件管家
   duplicates <扫描ID> [--min-size 0] [--limit 25]
   plan <扫描ID> [--mode category|rename|combined] [--template '{date}_{seq}'] [--target 分类目录] [--ext pdf]
   show-plan <计划ID> [--offset 0] [--limit 25]
-  rules [规则JSON路径]
+  search <扫描ID> [--name 关键词] [--directory 子目录] [--ext txt] [--category 文档] [--modified-after 毫秒] [--modified-before 毫秒]
+  rules [规则JSON路径] [--expected-revision 当前规则版本]
   backup
   backups
   verify-backup <备份文件名>
@@ -45,6 +46,9 @@ const { positionals: [command, operand, ...extra], values } = parseArgs({
     hash: { type: 'boolean' },
     offset: { type: 'string' },
     limit: { type: 'string' },
+    name: { type: 'string' }, directory: { type: 'string' }, category: { type: 'string' },
+    'modified-after': { type: 'string' }, 'modified-before': { type: 'string' },
+    'max-size': { type: 'string' }, 'expected-revision': { type: 'string' },
     'min-size': { type: 'string' },
     mode: { type: 'string' },
     template: { type: 'string' },
@@ -90,6 +94,10 @@ async function main() {
   }
   const butler = new Butler(config)
   try {
+    const query = { name: values.name, extension: values.ext, directory: values.directory, category: values.category,
+      minSize: int(values['min-size']), maxSize: int(values['max-size']),
+      modifiedAfter: values['modified-after'] === undefined ? undefined : Number(values['modified-after']),
+      modifiedBefore: values['modified-before'] === undefined ? undefined : Number(values['modified-before']) }
     let result: unknown
     switch (command) {
       case 'authorize': result = butler.authorize(required(), int(values['max-depth']), values.exclude, values['share-metadata'], values['allow-write']); break
@@ -113,13 +121,14 @@ async function main() {
       case 'cancel': result = { requested: butler.cancelScan(required()) }; break
       case 'classify': result = butler.classifications(required(), offset, limit); break
       case 'duplicates': result = await butler.duplicates(required(), int(values['min-size']), limit); break
+      case 'search': result = butler.search(required(), { ...query, offset, limit }); break
       case 'plan': {
         const mode = values.mode
         if (mode !== undefined && mode !== 'category' && mode !== 'rename' && mode !== 'combined') {
           throw new ButlerError('SFB_INVALID_ARGUMENT', '无效的整理模式。')
         }
         const options: PlanOptions = {
-          mode, renameTemplate: values.template, relativeDirectory: values.target, extension: values.ext,
+          mode, filters: query, renameTemplate: values.template, relativeDirectory: values.target, extension: values.ext,
         }
         const { operations, ...summary } = await butler.createPlan(required(), options)
         result = { ...summary, total: operations.length, operations: operations.slice(offset, offset + (limit ?? 25)) }
@@ -130,7 +139,15 @@ async function main() {
         result = { ...summary, total: operations.length, operations: operations.slice(offset, offset + (limit ?? 25)) }
         break
       }
-      case 'rules': result = operand ? butler.setRules(JSON.parse(readFileSync(operand, 'utf8'))) : butler.rules(); break
+      case 'rules':
+        if (operand) {
+          const raw = readFileSync(operand, 'utf8')
+          let rules: unknown
+          try { rules = JSON.parse(raw) } catch { throw new ButlerError('SFB_INVALID_RULE', '规则 JSON 格式无效。') }
+          butler.setRules(rules, values['expected-revision'])
+        }
+        result = butler.ruleSettings()
+        break
       case 'backup': result = butler.backup(); break
       default: throw new ButlerError('SFB_INVALID_ARGUMENT', '未知命令。运行 --help 查看使用方式。')
     }

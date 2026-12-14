@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { digest, rulesRevision } from './scope.js'
+import { randomUUID } from 'node:crypto'
 import { dirname, extname, posix } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { contentClassification, directoryFor, documentDate, matches, rename, validateDirectoryTemplate, validateTemplate } from './classification.js'
@@ -9,7 +10,20 @@ import type { FileRecord, Operation, Plan, PlanOptions, Root, Rule, Scan } from 
 
 const collisionKey = (value: string) => value.normalize('NFC').toLowerCase()
 const directoryName = (path: string) => dirname(path) === '.' ? '' : dirname(path)
-const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export function summarizePlan(operations: Operation[]) {
+  let moves = 0, renames = 0, unselectedCount = 0, blockedCount = 0, conflicts = 0, totalBytes = 0
+  for (const op of operations) {
+    if (op.type === 'SKIP') { blockedCount++; if (op.conflict) conflicts++ }
+    else if (!op.selected) unselectedCount++
+    else {
+      totalBytes += op.size
+      if (op.type === 'MOVE') moves++
+      else renames++
+    }
+  }
+  return { moves, renames, conflicts, totalBytes, total: operations.length, listedCount: operations.length,
+    selectedCount: moves + renames, operationCount: moves + renames, skipped: blockedCount, unselectedCount, blockedCount }
+}
 
 export class Targets {
   readonly #cache = new Map<string, Map<string, string[]>>()
@@ -202,7 +216,8 @@ export async function planFor(
   check()
   const createdAt = Date.now()
   const content = {
-    id: randomUUID(), rootId: root.id, scanId: scan.id, ruleVersion: digest(rules),
+    id: randomUUID(), rootId: root.id, scanId: scan.id, ruleVersion: rulesRevision(rules),
+    scope: options.scope, rootRevision: root.revision, options: { ...options, scope: undefined },
     createdAt, expiresAt: createdAt + ttl * 1000,
     operationCount: operations.filter((operation) => operation.selected).length,
     totalBytes: operations.reduce((total, operation) => total + (operation.selected ? operation.size : 0), 0),

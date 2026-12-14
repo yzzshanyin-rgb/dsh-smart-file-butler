@@ -51,7 +51,8 @@ test('旧版 SQLite 授权和预览迁移为默认只读，并保留内容', asy
   try {
     const migration = listBackups(stateDir).find((item) => item.kind === 'migration')
     assert.equal(checkBackup(stateDir, migration.name).version, 1)
-    assert.deepEqual(butler.roots(), [root])
+    assert.ok(butler.roots()[0].revision)
+    assert.deepEqual(butler.roots(), [{ ...root, revision: butler.roots()[0].revision }])
     assert.deepEqual(butler.plan(plan.id), plan)
     assert.throws(() => butler.operations.approve(plan.id, plan.digest, 'owner'), { code: 'SFB_READ_ONLY_ROOT' })
     assert.deepEqual(butler.history(), [])

@@ -5,6 +5,9 @@ import { pipeline } from 'node:stream/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { Butler, privacy } from './butler.js'
 import { canMove, excludedNames } from './guard.js'
+import { summarizePlan } from './plans.js'
+import { filters } from './scope.js'
+import type { Filters, Scope } from './scope.js'
 import type { PlanEdit } from './plans.js'
 import { checkBackup, listBackups, restoreBackup, stateFailure } from './state.js'
 import { ButlerError, errorCode } from './types.js'
@@ -154,7 +157,7 @@ function uid(value: unknown) {
 }
 
 function edits(value: unknown): PlanEdit[] {
-  if (!Array.isArray(value) || value.length > 1000) return invalid()
+  if (!Array.isArray(value) || value.length > 25) return invalid()
   const result = value.map((entry) => {
     const edit = object(entry)
     return { id: uid(edit.id), selected: boolean(edit.selected), target: optional(edit.target), privateName: boolean(edit.privateName) }
@@ -181,14 +184,18 @@ async function body(req: IncomingMessage) {
   }
 }
 
-function preview(plan: Plan, offset: number, limit: number) {
+function preview(plan: Plan, offset: number, limit: number, view: unknown) {
   const { operations, ...summary } = plan
+  const filtered = view === 'conflicts' ? operations.filter((op) => op.conflict) :
+    view === 'selected' ? operations.filter((op) => op.selected) : operations
+  const page = filtered.slice(offset, offset + limit)
+  const last = page.at(-1)
+  const past = last ? operations.indexOf(last) + 1 : 0
+  const nextConflictOffset = operations.slice(past).some((op) => op.conflict)
+    ? operations.slice(0, past).filter((op) => op.conflict).length : null
   return {
-    ...summary, total: operations.length,
-    moves: operations.filter((operation) => operation.selected && operation.type === 'MOVE').length,
-    renames: operations.filter((operation) => operation.selected && operation.type === 'RENAME').length,
-    conflicts: operations.filter((operation) => operation.conflict).length,
-    operations: operations.slice(offset, offset + limit).map(({ fingerprint: _private, ...op }) => op),
+    ...summary, ...summarizePlan(operations), filteredTotal: filtered.length, filtered: summarizePlan(filtered), nextConflictOffset,
+    operations: page.map(({ fingerprint: _private, parents: _pins, ...op }) => op),
   }
 }
 
@@ -196,7 +203,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
   const action = string(args.action, 32)
   const offset = integer(args.offset, 0, 100_000)
   const limit = integer(args.limit, 25, 100)
-  const planPage = (plan: Plan) => preview(plan, offset, limit)
+  const planPage = (plan: Plan) => preview(plan, offset, Math.min(limit, 25), args.view)
   const privacyLevel = () => args.aiPrivacy === undefined ? undefined : integer(args.aiPrivacy, 0, 3) as PrivacyLevel
 
   switch (action) {
@@ -208,11 +215,20 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
       return butler.authorize(string(args.path), integer(args.maxDepth, butler.config.maxDepth, 64),
         strings(args.exclude), boolean(args.shareMetadata), boolean(args.allowWrite), privacyLevel())
     }
+    case 'root-impact': return butler.impact(uid(args.rootId))
     case 'root-update': {
-      return butler.updateRoot(uid(args.rootId), {
-        maxDepth: integer(args.maxDepth, butler.config.maxDepth, 64), exclude: strings(args.exclude),
-        shareMetadata: boolean(args.shareMetadata), allowWrite: boolean(args.allowWrite), aiPrivacy: privacyLevel(),
-      })
+      const rootId = uid(args.rootId)
+      try {
+        return butler.updateRoot(rootId, { expectedRevision: optional(args.expectedRevision),
+          maxDepth: args.maxDepth === undefined ? undefined : integer(args.maxDepth, 0, 64),
+          exclude: args.exclude === undefined ? undefined : strings(args.exclude),
+          shareMetadata: args.shareMetadata === undefined ? undefined : boolean(args.shareMetadata),
+          allowWrite: args.allowWrite === undefined ? undefined : boolean(args.allowWrite), aiPrivacy: privacyLevel(),
+        })
+      } catch (error) {
+        if (errorCode(error) === 'SFB_INVALID_ARGUMENT') throw new ButlerError('SFB_INVALID_CONFIG', '目录设置格式无效。')
+        throw error
+      }
     }
     case 'root-revoke': return { revoked: butler.revoke(uid(args.rootId)) }
     case 'root-capability': return butler.rootCapability(uid(args.rootId))
@@ -229,23 +245,23 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'duplicates': {
       return butler.duplicates(uid(args.scanId), integer(args.minSize, 0, Number.MAX_SAFE_INTEGER), limit)
     }
-    case 'search': return butler.search(uid(args.scanId), {
-      name: optional(args.name), extension: optional(args.extension), category: optional(args.category),
-      directory: optional(args.directory), minSize: integer(args.minSize, 0, Number.MAX_SAFE_INTEGER),
-      maxSize: integer(args.maxSize, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
-      modifiedAfter: integer(args.modifiedAfter, 0, Number.MAX_SAFE_INTEGER),
-      modifiedBefore: integer(args.modifiedBefore, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), offset, limit,
-    })
+    case 'search': return butler.search(uid(args.scanId), { ...filters(args as Filters), offset, limit })
     case 'plan': {
       const mode = string(args.mode ?? 'category')
       if (mode !== 'category' && mode !== 'rename' && mode !== 'combined') return invalid()
-      return planPage(await butler.createPlan(uid(args.scanId), {
+      const scanId = uid(args.scanId)
+      if (!args.scope) throw new ButlerError('SFB_SCOPE_CHANGED', '请刷新并确认预览范围。')
+      const scope = object(args.scope) as unknown as Scope
+      if (butler.status(scanId).status === 'partial' && !boolean(args.confirmPartial)) {
+        throw new ButlerError('SFB_SCOPE_CHANGED', '请确认仅预览本次扫描已读取的文件。')
+      }
+      return planPage(await butler.createPlan(scanId, { scope,
         mode, extension: optional(args.extension), relativeDirectory: optional(args.relativeDirectory),
         dateSource: args.dateSource === 'capture' ? 'capture' : args.dateSource === 'document' ? 'document' : 'modified',
         subcategory: optional(args.subcategory),
         classificationMode: args.classificationMode === 'content' ? 'content' : 'rules',
         renameTemplate: optional(args.renameTemplate),
-      }))
+      }, false, signal))
     }
     case 'plan-detail': return planPage(butler.plan(uid(args.planId)))
     case 'plan-edit': return planPage(butler.operations.edit(uid(args.planId), string(args.digest, 64), edits(args.edits)))
@@ -272,8 +288,12 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'database-backup': return butler.backup()
     case 'database-verify': return checkBackup(butler.config.stateDir, string(args.name, 120))
     case 'cleanup': return { deleted: butler.operations.cleanup() }
-    case 'rules': return butler.rules()
-    case 'rules-save': return butler.setRules(args.rules)
+    case 'rules': return butler.ruleSettings()
+    case 'rules-save': {
+      if (!args.expectedRevision) throw new ButlerError('SFB_RULES_STALE', '请刷新并重新核对规则。')
+      butler.setRules(args.rules, string(args.expectedRevision, 64))
+      return butler.ruleSettings()
+    }
     default: return invalid()
   }
 }

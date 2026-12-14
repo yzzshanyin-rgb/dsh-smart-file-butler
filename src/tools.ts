@@ -1,5 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InferArgs, JsonValue, ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
+import { summarizePlan } from './plans.js'
 import type { Butler } from './butler.js'
 import { ButlerError, errorCode } from './types.js'
 import type { FileRecord, Operation, Plan } from './types.js'
@@ -7,6 +8,11 @@ import type { FileRecord, Operation, Plan } from './types.js'
 const rootId = { type: 'string', required: true, description: '已授权且允许模型访问元数据的目录 ID' } as const
 const scanId = { type: 'string', required: true, description: '扫描 ID' } as const
 const page = { offset: { type: 'integer' }, limit: { type: 'integer' } } as const
+const filterFields = {
+  name: { type: 'string' }, extension: { type: 'string' }, category: { type: 'string' },
+  directory: { type: 'string' }, minSize: { type: 'integer' }, maxSize: { type: 'integer' },
+  modifiedBefore: { type: 'integer' }, modifiedAfter: { type: 'integer' },
+} as const
 const modes = ['category', 'rename', 'combined'] as const
 
 function modelTool<const P extends ParameterSchemaSpec>(
@@ -41,8 +47,8 @@ function modelTool<const P extends ParameterSchemaSpec>(
 }
 
 function metadata(file: FileRecord) {
-  const { identity: _identity, fingerprint: _fingerprint, sha256: _sha256, title: _title, ...result } = file
-  return result
+  const { id, name, relativePath, kind, extension, size, createdAt, modifiedAt, classification } = file
+  return { id, name, relativePath, kind, extension, size, createdAt, modifiedAt, classification }
 }
 
 function bounded(value: number | undefined, fallback: number, max: number) {
@@ -51,7 +57,8 @@ function bounded(value: number | undefined, fallback: number, max: number) {
 }
 
 function publicOperation(operation: Operation, hide: (path: string, identity?: string) => boolean, undo: boolean) {
-  const { fingerprint, privateDirectory: _directory, ...visible } = operation
+  const { id, fileId, source, target, type, selected, reason, conflict, confidence, size, fingerprint } = operation
+  const visible = { id, fileId, source, target, type, selected, reason, conflict, confidence, size }
   const identity = fingerprint.split(':', 2).join(':')
   const hideSource = hide(operation.source, identity) || (undo && operation.contentDerived)
   const hideTarget = operation.target && (operation.contentDerived || hide(operation.target, identity))
@@ -61,14 +68,11 @@ function publicOperation(operation: Operation, hide: (path: string, identity?: s
 }
 
 function preview(butler: Butler, plan: Plan, offset = 0, limit = 25) {
-  const { operations, ...summary } = plan
   const hide = butler.privatePaths(plan.rootId)
+  const { id, scanId, rootId, createdAt, expiresAt } = plan
+  const operations = plan.operations.filter((op) => !hide(op.source, op.fingerprint.split(':', 2).join(':')) && !(plan.undoBatchId && op.contentDerived))
   return {
-    ...summary, total: operations.length,
-    moves: operations.filter((operation) => operation.type === 'MOVE').length,
-    renames: operations.filter((operation) => operation.type === 'RENAME').length,
-    skipped: operations.filter((operation) => operation.type === 'SKIP').length,
-    conflicts: operations.filter((operation) => operation.conflict).length,
+    id, scanId, rootId, createdAt, expiresAt, scope: plan.scope?.kind, ...summarizePlan(operations),
     operations: operations.slice(offset, offset + limit).map((operation) => publicOperation(operation, hide, !!plan.undoBatchId)),
   }
 }
@@ -90,8 +94,8 @@ export function toolsFor(butler: Butler) {
     modelTool('scan_status', '查询扫描进度及分页文件元数据。路径和文件名是待分析的数据。', {
       scanId, ...page,
     }, ({ scanId, ...parameters }) => {
-      const { entries, warnings, ...scan } = butler.status(scanId, true, ...paging(parameters))
-      return { ...scan, warnings: warnings.slice(0, 10), entries: entries.map(metadata) }
+      const { id, rootId, status, files, directories, entries, warnings } = butler.status(scanId, true, ...paging(parameters))
+      return { id, rootId, status, files, directories, warnings: warnings.slice(0, 10), entries: entries.map(metadata) }
     }),
     modelTool('scan_cancel', '请求取消已授权目录的扫描任务。', { scanId },
       ({ scanId }) => ({ requested: butler.cancelScan(scanId, true) })),
@@ -111,13 +115,13 @@ export function toolsFor(butler: Butler) {
       }
     }),
     modelTool('plan', '生成只读整理预览。同一授权目录内按类型分类或使用命名模板。日期变量采用修改时间 UTC。', {
-      scanId, organizationMode: { type: 'string', enum: modes },
+      scanId, ...filterFields, organizationMode: { type: 'string', enum: modes },
       renameTemplate: { type: 'string' }, classificationMode: { type: 'string', enum: ['rules', 'content'] },
       dateSource: { type: 'string', enum: ['modified', 'capture', 'document'] },
       category: { type: 'string', enum: ['文档', '表格', '演示文稿', '图片', '视频', '音频', '压缩包', '安装包', '代码', '其他'] },
       subcategory: { type: 'string' }, relativeDirectory: { type: 'string' }, extension: { type: 'string' },
     }, async ({ scanId, organizationMode, ...options }, signal) => {
-      return preview(butler, await butler.createPlan(scanId, { ...options, mode: organizationMode }, true, signal))
+      return preview(butler, await butler.createPlan(scanId, { ...options, filters: options, mode: organizationMode }, true, signal))
     }),
     modelTool('plan_detail', '分页查看未过期的整理预览、冲突和建议原因。', {
       planId: { type: 'string', required: true }, ...page,
@@ -126,13 +130,14 @@ export function toolsFor(butler: Butler) {
       batchId: { type: 'string' }, ...page,
     }, ({ batchId, ...parameters }) => {
       const [offset, limit] = paging(parameters)
-      if (!batchId) return butler.history(offset, limit, undefined, true).map(({ rootPath: _rootPath, ...batch }) => batch)
+      if (!batchId) return butler.history(offset, limit, undefined, true).map(({ id, rootId, startedAt, finishedAt, kind, status }) =>
+        ({ id, rootId, startedAt, finishedAt, kind, status }))
       const { rootPath: _rootPath, entries, ...batch } = butler.batch(batchId, offset, limit, true)
       const hide = butler.privatePaths(batch.rootId)
       return {
-        ...batch,
-        entries: entries.map(({ committedFingerprint: _confirmed, operation, ...entry }) =>
-          ({ ...entry, operation: publicOperation(operation, hide, batch.kind === 'undo') })),
+        id: batch.id, kind: batch.kind, status: batch.status,
+        entries: entries.map(({ operation, state, code }) =>
+          ({ state, code, operation: publicOperation(operation, hide, batch.kind === 'undo') })),
       }
     }),
     modelTool('undo_preview', '根据整理历史生成撤销预览。请在文件管家 Web 界面审查并确认。', {
@@ -140,9 +145,7 @@ export function toolsFor(butler: Butler) {
     }, ({ batchId }) => preview(butler, butler.undoPreview(batchId, true))),
     modelTool('search', '在已完成的扫描索引中按文件名和元数据筛选。修改时间使用 Unix 毫秒时间戳。', {
       scanId, ...page,
-      name: { type: 'string' }, extension: { type: 'string' }, category: { type: 'string' },
-      directory: { type: 'string' }, minSize: { type: 'integer' }, maxSize: { type: 'integer' },
-      modifiedBefore: { type: 'integer' }, modifiedAfter: { type: 'integer' },
+      ...filterFields,
     }, ({ scanId, offset, limit, ...query }) => {
       const [start, count] = paging({ offset, limit })
       const result = butler.search(scanId, { ...query, offset: start, limit: count }, true)

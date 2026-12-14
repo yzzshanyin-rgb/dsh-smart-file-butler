@@ -99,7 +99,7 @@ test('执行中撤回目录写权限会停止余下文件', moveOptions, async (
   const move = Guard.prototype.move
   t.mock.method(Guard.prototype, 'move', function (...args) {
     const result = move.apply(this, args)
-    setImmediate(() => butler.updateRoot(root.id, { maxDepth: 6, exclude: [], allowWrite: false, shareMetadata: false }))
+    setImmediate(() => butler.updateRoot(root.id, { expectedRevision: root.revision, maxDepth: 6, exclude: [], allowWrite: false, shareMetadata: false }))
     return result
   })
   const done = await butler.operations.wait(submit(butler, plan).id)
@@ -116,7 +116,7 @@ test('人工审批绑定主体和内容，改动需要重审，重复提交仅�
   assert.throws(() => butler.operations.start(plan.id, plan.digest, first.token, 'owner-2'), { code: 'SFB_APPROVAL_REQUIRED' })
   const edited = butler.operations.edit(plan.id, plan.digest, [{ id: plan.operations[0].id, selected: true, target: '资料/目标.txt' }])
   assert.notEqual(plan.digest, edited.digest)
-  assert.throws(() => butler.operations.start(plan.id, plan.digest, first.token, subject), { code: 'SFB_PLAN_MISMATCH' })
+  assert.throws(() => butler.operations.start(plan.id, plan.digest, first.token, subject), { code: 'SFB_APPROVAL_REQUIRED' })
   const next = butler.operations.approve(edited.id, edited.digest, subject)
   const batch = butler.operations.start(edited.id, edited.digest, next.token, subject)
   assert.equal(butler.operations.start(edited.id, edited.digest, next.token, subject).id, batch.id)
@@ -450,4 +450,19 @@ test('持锁窗口已提交的同一批准只返回原回执，取消复核保�
   assert.equal(other.operations.reconcile(batch.id).status, 'cancelled')
   assert.equal(other.operations.batch(batch.id).finishedAt, result.finishedAt)
   assert.equal(other.batch(batch.id).entries.length, 1)
+})
+
+test('搜索三选一后仅移动匹配文件，原规则变化不阻止撤销', moveOptions, async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  for (const name of ['合同.txt', 'third.txt', 'image.md']) await writeFile(join(rootPath, name), name)
+  const scan = await butler.waitForScan(butler.startScan(root.id).id)
+  const { scope } = butler.search(scan.id, { name: '合同', extension: 'txt' })
+  const plan = await butler.createPlan(scan.id, { scope })
+  const batch = await butler.operations.wait(submit(butler, plan).id)
+  assert.equal(batch.successCount, 1)
+  assert.equal(batch.listedCount, 1)
+  for (const name of ['third.txt', 'image.md']) assert.equal(await readFile(join(rootPath, name), 'utf8'), name)
+  butler.setRules([{ id: '1', name: '保留', when: {}, action: { skip: true } }])
+  assert.equal((await butler.operations.wait(submit(butler, butler.undoPreview(batch.id)).id)).successCount, 1)
+  assert.equal(await readFile(join(rootPath, '合同.txt'), 'utf8'), '合同.txt')
 })

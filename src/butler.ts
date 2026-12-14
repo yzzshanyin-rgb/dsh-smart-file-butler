@@ -5,7 +5,9 @@ import { suggestWithAI, suggestionEndpoint } from './ai.js'
 import { classify, contentClassification, matches, validateRules } from './classification.js'
 import { fingerprint, Guard, identity } from './guard.js'
 import { Operations } from './operations.js'
-import { planFor } from './plans.js'
+import { changed, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
+import type { Filters } from './scope.js'
+import { planFor, summarizePlan } from './plans.js'
 import { Store } from './store.js'
 import { listBackups, stateDirectory } from './state.js'
 import { ButlerError, errorCode } from './types.js'
@@ -97,6 +99,7 @@ export class Butler {
 
   authorize(path: string, maxDepth = this.config.maxDepth, exclude: string[] = [], shareMetadata = false, allowWrite = false, aiPrivacy?: PrivacyLevel) {
     this.#validateRootSettings(maxDepth, exclude, aiPrivacy)
+    if (aiPrivacy !== undefined && aiPrivacy < 2) shareMetadata = false
     const bound = this.#guard.authorize(path)
     if (this.#store.roots().some((root) => root.path === bound.path)) {
       throw new ButlerError('SFB_ROOT_EXISTS', '目录已授权。可在目录设置中调整。')
@@ -106,13 +109,25 @@ export class Butler {
     return root
   }
 
-  updateRoot(id: string, options: Pick<Root, 'maxDepth' | 'exclude' | 'shareMetadata' | 'allowWrite' | 'aiPrivacy'>) {
-    const root = this.#root(id)
-    this.#validateRootSettings(options.maxDepth, options.exclude, options.aiPrivacy)
-    const result = { ...root, ...options, revision: randomUUID() }
-    this.#store.updateRoot(result)
-    this.#abortAI(id)
-    return result
+  impact(id: string) {
+    this.#root(id)
+    return { ...this.#store.impact(id), ai: [...this.#aiRequests.values()].filter((rootId) => rootId === id).length }
+  }
+
+  updateRoot(id: string, options: Partial<Pick<Root, 'maxDepth' | 'exclude' | 'shareMetadata' | 'allowWrite' | 'aiPrivacy'>> & { expectedRevision?: string }) {
+    const result = this.#store.updateRoot(id, options.expectedRevision, (current) => {
+      const root = { ...current }
+      if (options.maxDepth !== undefined) root.maxDepth = options.maxDepth
+      if (options.exclude !== undefined) root.exclude = options.exclude
+      if (options.allowWrite !== undefined && Boolean(current.allowWrite) !== options.allowWrite) root.allowWrite = options.allowWrite
+      if (options.aiPrivacy !== undefined && privacy(current) !== options.aiPrivacy) root.aiPrivacy = options.aiPrivacy
+      if (options.shareMetadata !== undefined) root.shareMetadata = options.shareMetadata
+      if (privacy(root) < 2) root.shareMetadata = false
+      this.#validateRootSettings(root.maxDepth, root.exclude, root.aiPrivacy)
+      return root
+    })
+    if (result.changed) this.#abortAI(id)
+    return result.root
   }
 
   #validateRootSettings(maxDepth: number, exclude: string[], aiPrivacy?: PrivacyLevel) {
@@ -135,10 +150,15 @@ export class Butler {
     }
   }
 
-  setRules(input: unknown) {
+  setRules(input: unknown, expected?: string) {
     const rules = validateRules(input)
-    this.#store.setRules(rules)
+    this.#store.setRules(rules, expected)
     return rules
+  }
+
+  ruleSettings() {
+    const rules = this.rules()
+    return { rules, rulesRevision: rulesRevision(rules) }
   }
 
   rules() {
@@ -151,8 +171,7 @@ export class Butler {
     return {
       scans,
       plans: this.#store.plans(rootId).map(({ operations, ...plan }) => ({
-        ...plan, total: operations.length,
-        conflicts: operations.filter((operation) => operation.conflict).length,
+        ...plan, ...summarizePlan(operations),
         batchId: this.#store.planForBatch(plan.id)?.id,
       })),
       history: this.#store.history(0, 1, rootId),
@@ -212,9 +231,11 @@ export class Butler {
   status(id: string, model = false, offset = 0, limit = 0) {
     const { scan, root } = this.#scan(id, model)
     if (model) {
-      const hidden = this.#store.privateNames(root.path)
-      return { ...scan, warnings: scan.warnings.filter((warning) => !hidden(warning.path)),
-        entries: limit > 0 ? this.#store.page(id, offset, limit).filter((file) => !hidden(file.relativePath, file.identity)) : [] }
+      const visible = this.#visibleFiles(id, root, true, false)
+      const files = visible.filter((entry) => entry.kind === 'file').length
+      const warnings = scan.warnings.filter((warning) => visible.some((file) => file.relativePath === warning.path))
+      return { ...scan, files, directories: visible.length - files, skipped: 0, failed: warnings.length, warnings,
+        entries: visible.slice(offset, offset + limit) }
     }
     return { ...scan, entries: limit > 0 ? this.#store.page(id, offset, limit) : [] }
   }
@@ -375,6 +396,7 @@ export class Butler {
 
   async #duplicates(id: string, minSize: number, maxGroups: number, model: boolean, signal?: AbortSignal) {
     const { root } = this.#readyScan(id, model)
+    const visibility = this.#store.visibility(model)
     const sizes = new Map<number, FileRecord[]>()
     for (const file of this.#visibleFiles(id, root, model)) {
       if (file.size < minSize) continue
@@ -436,11 +458,8 @@ export class Butler {
       })
     }
     check()
-    if (model) {
-      const hidden = this.#store.privateNames(root.path)
-      return { groupCount: groups.length, groups: groups.slice(0, maxGroups).filter((group) => !group.paths.some((path) =>
-        hidden(path))), failed, warnings: warnings.filter((warning) => !hidden(warning.path)) }
-    }
+    if (this.#store.visibility(model) !== visibility) throw changed()
+    groups.sort((a, b) => b.redundantBytes - a.redundantBytes || (a.id < b.id ? -1 : 1))
     return { groupCount: groups.length, groups: groups.slice(0, maxGroups), failed, warnings }
   }
 
@@ -465,7 +484,7 @@ export class Butler {
       }
       this.#unchanged(root, model)
     }
-    return { total: files.length, failed: scan.failed, counts, files: page }
+    return { total: files.length, failed: model ? undefined : scan.failed, counts, files: page }
   }
 
   aiSuggestion(scanId: string, fileId: string, level: PrivacyLevel = 0, signal?: AbortSignal) {
@@ -515,20 +534,14 @@ export class Butler {
     }
   }
 
-  search(id: string, query: {
-    name?: string; extension?: string; category?: string; directory?: string; minSize?: number; maxSize?: number;
-    modifiedAfter?: number; modifiedBefore?: number; offset?: number; limit?: number
-  }, model = false) {
-    const { root } = this.#readyScan(id, model)
-    const files = this.#visibleFiles(id, root, model).filter((file) =>
-      (!query.name || file.name.toLowerCase().includes(query.name.toLowerCase())) &&
-      (!query.extension || file.extension === query.extension.replace(/^\./u, '').toLowerCase()) &&
-      (!query.category || file.classification?.category === query.category) &&
-      (!query.directory || file.relativePath.startsWith(`${query.directory}/`)) &&
-      file.size >= (query.minSize ?? 0) && file.size <= (query.maxSize ?? Infinity) &&
-      file.modifiedAt >= (query.modifiedAfter ?? 0) && file.modifiedAt <= (query.modifiedBefore ?? Infinity))
+  search(id: string, query: Filters & { offset?: number; limit?: number }, model = false) {
+    const { root, scan } = this.#readyScan(id, model)
+    const filter = filters(query)
+    const version = this.#store.visibility(model)
+    const files = this.#visibleFiles(id, root, model).filter((file) => matchesFilter(file, filter))
     const offset = query.offset ?? 0
-    return { total: files.length, files: files.slice(offset, offset + (query.limit ?? 25)) }
+    return { total: files.length, files: files.slice(offset, offset + (query.limit ?? 25)),
+      scope: makeScope(root, scan, model, version, filter, files.length) }
   }
 
   createPlan(scanId: string, options: PlanOptions = {}, model = false, signal?: AbortSignal) {
@@ -542,11 +555,17 @@ export class Butler {
       if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
       this.#unchanged(root, model)
     }
-    const result = await planFor(this.#guard, root, scan, this.#visibleFiles(scanId, root, model),
-      this.#store.rules(), options, this.config.planTtlSeconds, check)
+    const search = this.search(scanId, { ...options.scope?.filters, ...(!options.scope && options.filters), limit: this.config.maxFiles }, model)
+    if (options.scope && (search.scope.scopeDigest !== options.scope.scopeDigest || options.scope.count !== search.total ||
+        options.scope.kind !== search.scope.kind || options.scope.channel !== search.scope.channel)) throw changed()
+    const extra = filters({ ...options.filters, extension: options.extension ?? options.filters?.extension, category: options.category ?? options.filters?.category })
+    const files = search.files.filter((file) => matchesFilter(file, extra))
+    if (!files.length) throw new ButlerError('SFB_PLAN_EMPTY', '没有匹配的文件，请调整筛选。')
+    const result = await planFor(this.#guard, root, scan, files, this.#store.rules(),
+      { ...options, scope: search.scope }, this.config.planTtlSeconds, check)
     this.#store.transaction(() => {
       this.#unchanged(root, model)
-      if (!this.#store.scan(scanId)) throw new ButlerError('SFB_SCAN_NOT_FOUND', '扫描已失效。')
+      this.#store.checkPlan(result)
       this.#store.addPlan(result)
     })
     return result

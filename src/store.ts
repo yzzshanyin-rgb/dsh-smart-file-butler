@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { changed, digest, makeScope, rulesRevision } from './scope.js'
 import { closeSync, constants, openSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -55,6 +57,12 @@ export class Store {
         }
       }
       db.exec('PRAGMA journal_mode=WAL;')
+      this.transaction(() => {
+        const update = db!.prepare("UPDATE roots SET data=json_set(data,'$.revision',?) WHERE id=?")
+        for (const row of db!.prepare("SELECT id FROM roots WHERE json_extract(data,'$.revision') IS NULL").all()) {
+          update.run(randomUUID(), row.id!)
+        }
+      })
     } catch (error) {
       try { db?.close() } finally { closeSync(lock) }
       throw stateFailure(error) ?? error
@@ -185,14 +193,53 @@ export class Store {
     }
   }
 
-  updateRoot(root: Root) {
-    this.transaction(() => {
-      if (!this.#db.prepare('UPDATE roots SET data=? WHERE id=?').run(JSON.stringify(root), root.id).changes) {
-        throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
+  impact(id: string) {
+    const row = this.#db.prepare(`
+      SELECT count(*) AS scans, sum(CASE WHEN json_extract(data,'$.status') IN ('pending','running') THEN 1 ELSE 0 END) AS running
+      FROM scans WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL
+    `).get(id)!
+    const plans = this.#db.prepare(`SELECT count(*) AS n FROM plans WHERE root_id=? AND expires_at>?
+      AND id NOT IN (SELECT plan_id FROM batches)`).get(id, Date.now())!
+    return { scans: Number(row.scans), running: Number(row.running), plans: Number(plans.n) }
+  }
+
+  updateRoot(id: string, expected: string | undefined, merge: (root: Root) => Root) {
+    return this.transaction(() => {
+      const current = this.root(id)
+      if (!current || current.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
+      if (!expected || expected !== current.revision) {
+        throw new ButlerError('SFB_ROOT_STALE', '其他窗口已更新权限，本次未保存。')
       }
-      this.#db.prepare('DELETE FROM plans WHERE root_id=?').run(root.id)
-      this.#db.prepare('DELETE FROM scans WHERE root_id=?').run(root.id)
+      const root = merge(current)
+      if (JSON.stringify(current) === JSON.stringify(root)) return { root, changed: false }
+      const rescan = root.maxDepth !== current.maxDepth || JSON.stringify(root.exclude) !== JSON.stringify(current.exclude)
+      root.revision = randomUUID()
+      this.#db.prepare('UPDATE roots SET data=? WHERE id=?').run(JSON.stringify(root), root.id)
+      this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(id)
+      this.#db.prepare('DELETE FROM plans WHERE root_id=? AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)').run(id)
+      this.#db.prepare(`UPDATE scans SET cancel_requested=1, data=json_set(data,'$.invalidated',json('true'))
+        WHERE root_id=? AND (? OR json_extract(data,'$.status') IN ('pending','running'))`).run(id, Number(rescan))
+      return { root, changed: true }
     })
+  }
+
+  visibility(model: boolean) {
+    return model ? digest(this.#db.prepare('SELECT path,identity FROM private_names ORDER BY path,identity').all()) : 'local'
+  }
+
+  checkPlan(plan: Plan) {
+    const root = this.root(plan.rootId)
+    if (!root || root.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
+    if (plan.rootRevision !== root.revision) throw changed()
+    if (plan.undoBatchId) return
+    if (rulesRevision(this.rules()) !== plan.ruleVersion) throw new ButlerError('SFB_RULES_STALE', '全局规则已更新，请重新预览。')
+    if (plan.retryBatchId) return
+    const scope = plan.scope
+    const scan = this.scan(plan.scanId)
+    if (!scope || !scan || scan.invalidated || !scan.generation) throw changed()
+    const model = scope.channel === 'model'
+    if (model && (!root.shareMetadata || (root.aiPrivacy ?? 2) < 2)) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '模型共享已关闭。')
+    if (scope.scopeDigest !== makeScope(root, scan, model, this.visibility(model), scope.filters, scope.count).scopeDigest) throw changed()
   }
 
   planForBatch(id: string) {
@@ -203,6 +250,8 @@ export class Store {
     this.transaction(() => {
       if (this.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '计划已开始执行。')
       if (this.plan(plan.id)?.digest !== expected) throw new ButlerError('SFB_PLAN_MISMATCH', '计划已变化。')
+      this.checkPlan(plan)
+      if (plan.digest !== expected) this.#db.prepare('DELETE FROM approvals WHERE plan_id=?').run(plan.id)
       this.#db.prepare('UPDATE plans SET data=?, expires_at=?, digest=? WHERE id=?')
         .run(JSON.stringify(plan), plan.expiresAt, plan.digest, plan.id)
     })
@@ -394,6 +443,7 @@ export class Store {
   scan(id: string) {
     const row = this.#db.prepare('SELECT data, heartbeat, cancel_requested FROM scans WHERE id=?').get(id)
     const scan = decode<Scan>(row?.data)
+    if (scan?.invalidated) return
     if (scan && (scan.status === 'pending' || scan.status === 'running') &&
         Date.now() - Number(row?.heartbeat) > 120_000) {
       scan.status = row?.cancel_requested ? 'cancelled' : 'failed'
@@ -422,7 +472,9 @@ export class Store {
 
   saveProgress(scan: Scan, batch: FileRecord[]) {
     this.transaction(() => {
-      const update = this.#db.prepare('UPDATE scans SET data=?, heartbeat=? WHERE id=?').run(JSON.stringify(scan), Date.now(), scan.id)
+      if (scan.status === 'completed' || scan.status === 'partial') scan.generation = randomUUID()
+      const update = this.#db.prepare("UPDATE scans SET data=?, heartbeat=? WHERE id=? AND json_extract(data,'$.generation') IS NULL AND json_extract(data,'$.invalidated') IS NULL").run(JSON.stringify(scan), Date.now(), scan.id)
+      if (!update.changes && this.scan(scan.id)?.generation) throw changed()
       if (update.changes) {
         const insert = this.#db.prepare('INSERT INTO entries VALUES (?, ?, ?, ?)')
         for (const record of batch) insert.run(scan.id, record.relativePath, record.kind, JSON.stringify(record))
@@ -452,8 +504,15 @@ export class Store {
     return decode<Rule[]>(this.#db.prepare('SELECT data FROM rules WHERE id=1').get()?.data) ?? []
   }
 
-  setRules(rules: Rule[]) {
-    this.#db.prepare('INSERT INTO rules VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(JSON.stringify(rules))
+  setRules(rules: Rule[], expected?: string) {
+    this.transaction(() => {
+      const current = this.rules()
+      const revision = rulesRevision(current)
+      if (expected !== revision && (expected !== undefined || (this.#db.prepare('SELECT 1 FROM rules').get() && rulesRevision(rules) !== revision))) {
+        throw new ButlerError('SFB_RULES_STALE', '全局规则已更新，未覆盖其他窗口的修改。')
+      }
+      this.#db.prepare('INSERT INTO rules VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(JSON.stringify(rules))
+    })
   }
 
   plan(id: string) {
@@ -470,7 +529,7 @@ export class Store {
   }
 
   scans(rootId: string, limit = 20) {
-    return this.#db.prepare('SELECT id FROM scans WHERE root_id=? ORDER BY started_at DESC LIMIT ?')
+    return this.#db.prepare("SELECT id FROM scans WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL ORDER BY started_at DESC LIMIT ?")
       .all(rootId, limit).map((row) => this.scan(row.id as string)!)
   }
 

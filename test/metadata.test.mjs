@@ -100,7 +100,7 @@ test('本地分类与拍摄日期参与预览，模型响应移除内容衍生�
   const content = await butler.createPlan(job.id, { classificationMode: 'content' })
   assert.equal(content.operations[2].target, '文档/合同/contract.md')
   const title = await butler.createPlan(job.id, { mode: 'rename', renameTemplate: '{title}', extension: 'md' })
-  assert.equal(title.operations[2].target, '2025年保密项目合同.md')
+  assert.equal(title.operations[0].target, '2025年保密项目合同.md')
   const year = await butler.createPlan(job.id, {
     relativeDirectory: '文档/合同/{year}', subcategory: '合同', dateSource: 'document',
   })
@@ -111,7 +111,7 @@ test('本地分类与拍摄日期参与预览，模型响应移除内容衍生�
     { planId: title.id }, { signal: new AbortController().signal },
   )
   assert.ok(!JSON.stringify(modelDetail).includes('保密项目合同'))
-  assert.equal(modelDetail.data.operations[2].target, null)
+  assert.equal(modelDetail.data.operations[0].target, null)
 })
 
 test('AI 出站请求按级别选择字段，拒绝超限并在撤销后停止', async (t) => {
@@ -151,7 +151,7 @@ test('AI 出站请求按级别选择字段，拒绝超限并在撤销后停止',
   await assert.rejects(butler.aiSuggestion(...offline, 1), { code: 'SFB_AI_PRIVACY' })
   assert.deepEqual(butler.roots(true), [])
   assert.equal(outgoing.length, 0)
-  butler.updateRoot(root.id, { maxDepth: 6, exclude: [], shareMetadata: true, aiPrivacy: 3 })
+  butler.updateRoot(root.id, { expectedRevision: root.revision, maxDepth: 6, exclude: [], shareMetadata: true, aiPrivacy: 3 })
   const ids = await scanFile()
   await assert.rejects(butler.aiSuggestion(...ids), { code: 'SFB_AI_PRIVACY' })
   const suggestion = await butler.aiSuggestion(...ids, 1)

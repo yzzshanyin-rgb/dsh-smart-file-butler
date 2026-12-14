@@ -86,6 +86,7 @@ export class Operations {
     return this.store.transaction(() => {
       const plan = this.#plan(planId, expectedDigest)
       this.#checkRoot(plan.rootId, checkedRoot)
+      this.store.checkPlan(plan)
       if (!plan.operationCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
       if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
       const token = randomBytes(32).toString('base64url')
@@ -151,6 +152,7 @@ export class Operations {
         const approval = this.store.approval(hash)!.data
         const plan = this.#plan(planId, expectedDigest)
         const root = this.#checkRoot(plan.rootId, checkedRoot)
+        this.store.checkPlan(plan)
         if (root.id !== approval.rootId) throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
         if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
         const selected = plan.operations.filter((operation) => operation.selected && operation.type !== 'SKIP' && operation.target)
@@ -408,7 +410,7 @@ export class Operations {
     const operations = changes.map(({ operation }) => ({ ...operation, id: randomUUID() }))
     const createdAt = Date.now()
     const plan = editPlan(this.guard, root, sealPlan({
-      id: randomUUID(), rootId: root.id, scanId: batch.scanId, ruleVersion: batch.ruleVersion,
+      id: randomUUID(), rootId: root.id, rootRevision: root.revision, retryBatchId: batch.id, scanId: batch.scanId, ruleVersion: batch.ruleVersion,
       createdAt, expiresAt: createdAt + this.ttlSeconds * 1000, operations,
       warnings: ['此预览仅包含原批次中已确认未执行的操作。'],
       operationCount: operations.length, totalBytes: operations.reduce((sum, operation) => sum + operation.size, 0),
@@ -457,7 +459,7 @@ export class Operations {
       })
     const createdAt = Date.now()
     const plan = sealPlan({
-      id: randomUUID(), scanId: batch.scanId, rootId: batch.rootId, ruleVersion: batch.ruleVersion,
+      id: randomUUID(), scanId: batch.scanId, rootId: batch.rootId, rootRevision: root.revision, ruleVersion: batch.ruleVersion,
       createdAt, expiresAt: createdAt + this.ttlSeconds * 1000, operations, warnings: [],
       operationCount: operations.filter((operation) => operation.selected).length,
       totalBytes: operations.reduce((sum, op) => sum + (op.selected ? op.size : 0), 0),
