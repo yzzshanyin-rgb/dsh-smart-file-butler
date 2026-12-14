@@ -90,6 +90,20 @@ static napi_value descriptor_path(napi_env env, napi_callback_info info) {
   return result;
 }
 
+static napi_value case_sensitive(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t count = 1;
+  int32_t fd;
+  napi_get_cb_info(env, info, &count, &arg, NULL, NULL);
+  if (count != 1 || napi_get_value_int32(env, arg, &fd) != napi_ok) return fail(env, EINVAL);
+#ifdef __APPLE__
+  napi_get_boolean(env, fpathconf(fd, _PC_CASE_SENSITIVE) > 0, &result);
+#else
+  napi_get_boolean(env, true, &result);
+#endif
+  return result;
+}
+
 static napi_value mount_id(napi_env env, napi_callback_info info) {
   napi_value arg, result;
   size_t count = 1;
@@ -190,6 +204,7 @@ NAPI_MODULE_INIT() {
     { "openChild", NULL, open_child, NULL, NULL, NULL, napi_default, NULL },
     { "descriptorPath", NULL, descriptor_path, NULL, NULL, NULL, napi_default, NULL },
     { "tryLock", NULL, try_lock, NULL, NULL, NULL, napi_default, NULL },
+    { "caseSensitive", NULL, case_sensitive, NULL, NULL, NULL, napi_default, NULL },
     { "mountId", NULL, mount_id, NULL, NULL, NULL, napi_default, NULL },
     { "listChildren", NULL, list_children, NULL, NULL, NULL, napi_default, NULL }
   };

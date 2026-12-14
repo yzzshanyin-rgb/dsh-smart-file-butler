@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { sameAfterMove } from './guard.js'
 import type { Guard } from './guard.js'
-import { editPlan, sealPlan, targetCollision } from './plans.js'
+import { editPlan, sealPlan, Targets } from './plans.js'
 import type { PlanEdit } from './plans.js'
 import { overlaps, pathKey } from './store.js'
 import type { Store } from './store.js'
@@ -204,6 +204,7 @@ export class Operations {
   async #run(batch: Batch, lock: number) {
     try {
       const entries = this.store.journal(batch.id)
+      const created = new Map<string, string>()
       const blocked = this.store.unresolvedPaths()
       let stopCode: string | undefined
       for (const entry of entries) {
@@ -240,7 +241,7 @@ export class Operations {
         if (!admitted && !result) break
         let committed: string | undefined
         if (admitted) {
-          try { committed = await this.guard.move(admitted, entry.operation, lock) } catch (error) {
+          try { committed = await this.guard.move(admitted, entry.operation, lock, created) } catch (error) {
             result = this.#failure(prepared, error)
           }
         }
@@ -419,17 +420,20 @@ export class Operations {
     }
     const root = this.store.root(batch.rootId)
     if (!root || root.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '请先确认原目录授权。')
+    const targets = new Targets(this.guard, root)
     const operations = this.store.journal(batchId).filter((row) => row.committedFingerprint && row.operation.target)
       .reverse().map((row): Operation => {
         const source = row.operation.target!
         const target = row.operation.source
         let conflict: string | undefined
+        let parents: Operation["parents"]
         try {
           if (row.state !== 'succeeded' || this.guard.excluded(root, target, true) ||
               this.guard.status(root, source) !== row.committedFingerprint) {
             throw new ButlerError('SFB_UNDO_CONFLICT', '整理后的文件已变化或已撤销。')
           }
-          conflict = targetCollision(this.guard, root, target)
+          conflict = targets.check(target)
+          if (!conflict) parents = this.guard.preflight(root, source, target)
         } catch (error) {
           conflict = errorCode(error)
         }
@@ -438,7 +442,7 @@ export class Operations {
           type: conflict ? 'SKIP' : dirname(source) === dirname(target) ? 'RENAME' : 'MOVE',
           reason: conflict ? '恢复条件不满足' : '恢复到整理前的位置',
           fingerprint: row.committedFingerprint!, confidence: 1, size: row.operation.size,
-          selected: !conflict, conflict, reversesId: row.operation.id, contentDerived: row.operation.contentDerived,
+          selected: !conflict, conflict, parents, reversesId: row.operation.id, contentDerived: row.operation.contentDerived,
         }
       })
     const createdAt = Date.now()

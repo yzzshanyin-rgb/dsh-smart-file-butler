@@ -159,8 +159,8 @@ test('真正执行、重启保留历史、撤销以及撤销重放防护', moveO
 test('执行时拒绝覆盖预览后出现的目标及已变化的源，独立文件仍完成', moveOptions, async (t) => {
   const { butler, root, rootPath } = await fixture(t)
   await Promise.all(['a.txt', 'b.txt', 'c.txt'].map((name) => writeFile(join(rootPath, name), name)))
-  const plan = await planned(butler, root)
   await mkdir(join(rootPath, '文档'))
+  const plan = await planned(butler, root)
   await writeFile(join(rootPath, '文档/a.txt'), '占用')
   await writeFile(join(rootPath, 'b.txt'), '改动')
   const batch = submit(butler, plan)
@@ -367,4 +367,66 @@ test('80 文件演示完成扫描、去重、预览、执行与恢复', moveOpti
   const reversal = submit(butler, butler.undoPreview(batch.id))
   assert.equal((await butler.operations.wait(reversal.id)).successCount, 70)
   for (const [file, content] of originals) assert.equal(await readFile(join(rootPath, file), 'utf8'), content)
+})
+
+test('预览按 NFD 字节预算跳过过长目标，不创建任何父目录', async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  await writeFile(join(rootPath, 'a.txt'), 'original')
+  const directory = Array(5).fill('中'.repeat(70)).join('/')
+  const plan = await planned(butler, root, { relativeDirectory: directory })
+  assert.equal(plan.operations[0].conflict, 'SFB_INVALID_TARGET')
+  assert.equal(plan.operationCount, 0)
+  await assert.rejects(readFile(join(rootPath, directory.split('/')[0])), { code: 'ENOENT' })
+})
+
+test('同名父目录替换和大小写变化区别于文件冲突', moveOptions, async (t) => {
+  const { butler, root, rootPath, outside } = await fixture(t)
+  await writeFile(join(rootPath, 'a.txt'), 'original')
+  await mkdir(join(rootPath, 'Reports'))
+  const plan = await planned(butler, root, { relativeDirectory: 'Reports' })
+  const other = await butler.createPlan(plan.scanId, { relativeDirectory: 'reports' })
+  assert.equal(other.operations[0].conflict, 'SFB_PARENT_CHANGED')
+  await rename(join(rootPath, 'Reports'), join(outside, 'old'))
+  await mkdir(join(rootPath, 'Reports'))
+  const result = await butler.operations.wait(submit(butler, plan).id)
+  assert.equal(butler.batch(result.id).entries[0].code, 'SFB_PARENT_CHANGED')
+  assert.equal(await readFile(join(rootPath, 'a.txt'), 'utf8'), 'original')
+})
+
+test('目录排除在递归前按卷规范化，近似前缀仍可读', async (t) => {
+  const { butler, rootPath, root } = await fixture(t)
+  butler.revoke(root.id)
+  const dir = root.caseSensitive ? 'Café' : 'CAFÉ'
+  const grant = butler.authorize(rootPath, 6, ['Cafe\u0301/**'])
+  for (const path of [dir, dir + '2']) {
+    await mkdir(join(rootPath, path))
+    await writeFile(join(rootPath, path, 'a.txt'), 'data')
+  }
+  const list = t.mock.method(Guard.prototype, 'list')
+  const scan = await butler.waitForScan(butler.startScan(grant.id).id)
+  assert.equal(scan.files, 1)
+  assert.equal(scan.directories, 1)
+  assert.equal(list.mock.calls.some(({ arguments: [, path] }) => path === dir), false)
+})
+
+test('路径长度包括终止符，在边界内往返，超出即保留', moveOptions, async (t) => {
+  const { butler, root, rootPath } = await fixture(t)
+  await writeFile(join(rootPath, 'a.txt'), 'content')
+  const scan = await butler.waitForScan(butler.startScan(root.id).id)
+  for (const length of [1022, 1023, 1024]) {
+    const start = Array(4).fill('x'.repeat(200)).join('/')
+    const extra = length - Buffer.byteLength(join(rootPath, start, 'a.txt')) - 1
+    const relativeDirectory = start + '/' + 'y'.repeat(extra)
+    const plan = await butler.createPlan(scan.id, { relativeDirectory })
+    if (length >= 1024) {
+      assert.equal(plan.operations[0].conflict, 'SFB_INVALID_TARGET')
+      continue
+    }
+    const moved = await butler.operations.wait(submit(butler, plan).id)
+    assert.equal(moved.successCount, 1, JSON.stringify(butler.batch(moved.id).entries))
+    const undo = await butler.operations.wait(submit(butler, butler.undoPreview(moved.id)).id)
+    assert.equal(undo.successCount, 1)
+    assert.equal(await readFile(join(rootPath, 'a.txt'), 'utf8'), 'content')
+    scan.id = (await butler.waitForScan(butler.startScan(root.id).id)).id
+  }
 })

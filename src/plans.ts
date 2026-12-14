@@ -11,7 +11,7 @@ const collisionKey = (value: string) => value.normalize('NFC').toLowerCase()
 const directoryName = (path: string) => dirname(path) === '.' ? '' : dirname(path)
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
-class Targets {
+export class Targets {
   readonly #cache = new Map<string, Map<string, string[]>>()
   readonly #reserved = new Map<string, { path: string; directory: boolean }>()
 
@@ -19,18 +19,18 @@ class Targets {
 
   check(target: string): string | undefined {
     let directory = ''
-    const components = parts(target, true)
+    const components = parts(target)
     for (const [index, name] of components.entries()) {
       const matches = this.children(directory).get(collisionKey(name))
       if (!matches?.length) return
       if (index === components.length - 1) return 'SFB_TARGET_EXISTS'
-      if (matches.length !== 1 || matches[0] !== name) return 'SFB_TARGET_EXISTS'
+      if (matches.length !== 1 || matches[0]!.normalize('NFC') !== name.normalize('NFC')) return 'SFB_PARENT_CHANGED'
       directory = posix.join(directory, name)
     }
   }
 
   plannedConflict(target: string) {
-    const components = parts(target, true)
+    const components = parts(target)
     let path = ''
     for (const [index, name] of components.entries()) {
       path = posix.join(path, name)
@@ -42,7 +42,7 @@ class Targets {
   }
 
   reserve(target: string) {
-    const components = parts(target, true)
+    const components = parts(target)
     let path = ''
     for (const [index, name] of components.entries()) {
       path = posix.join(path, name)
@@ -160,6 +160,7 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
       }
       if (number > 1000) return skip(operation, '无法分配唯一的文件名。', 'SFB_TARGET_EXISTS')
     }
+    operation.parents = guard.preflight(root, operation.source, candidate)
     targets.reserve(candidate)
     return {
       ...operation, target: candidate, selected: true,
@@ -237,7 +238,7 @@ export function editPlan(guard: Guard, root: Root, plan: Plan, edits: PlanEdit[]
     }
     const candidate = { ...operation, target, ...(edit?.privateName ? { contentDerived: true } : {}) }
     try {
-      parts(target, true)
+      parts(target, !plan.undoBatchId)
       if (guard.excluded(root, target, true)) {
         throw new ButlerError('SFB_PATH_ESCAPE', '目标位于排除目录。')
       }
@@ -246,6 +247,7 @@ export function editPlan(guard: Guard, root: Root, plan: Plan, edits: PlanEdit[]
       }
       const collision = targets.check(target) || targets.plannedConflict(target)
       if (collision) return skip(candidate, '目标路径冲突。', 'SFB_TARGET_EXISTS')
+      candidate.parents = guard.preflight(root, operation.source, target)
       targets.reserve(target)
       const { conflict: _conflict, ...clean } = candidate
       return {
@@ -264,8 +266,4 @@ export function editPlan(guard: Guard, root: Root, plan: Plan, edits: PlanEdit[]
     operationCount: operations.filter((operation) => operation.selected).length,
     totalBytes: operations.reduce((sum, operation) => sum + (operation.selected ? operation.size : 0), 0),
   })
-}
-
-export function targetCollision(guard: Guard, root: Root, path: string) {
-  return new Targets(guard, root).check(path)
 }

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { constants, closeSync, fstatSync, openSync } from 'node:fs'
+import { constants, closeSync, fstatSync, openSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { canMove, fingerprint } from '../dist/guard.js'
+import { canMove, fingerprint, identity } from '../dist/guard.js'
 import { resolvedPath } from './fixture.mjs'
 
 const options = { skip: process.env.SFB_TEST_WRITES !== '1' || !canMove(), timeout: 10_000 }
@@ -27,11 +27,12 @@ async function runRace(t, operation, sourceMarker, destination, concurrentChange
   const source = join(work, 'race.c')
   const binary = join(work, 'race')
   await writeFile(source, modified)
-  const compiled = spawnSync(process.env.CC || 'cc', ['-Wno-deprecated-declarations', source, '-o', binary], { encoding: 'utf8' })
+  const compiled = spawnSync(process.env.CC || 'cc', ['-Wno-deprecated-declarations', source, '-framework', 'CoreFoundation', '-o', binary], { encoding: 'utf8' })
   assert.equal(compiled.status, 0, compiled.stderr || compiled.error?.message)
   const rootFd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY)
   const sourceFd = openSync(join(root, 'source.txt'), constants.O_RDONLY)
-  const child = spawn(binary, [root, 'source.txt', destination, fingerprint(fstatSync(sourceFd, { bigint: true }))],
+  const child = spawn(binary, [root, 'source.txt', destination, fingerprint(fstatSync(sourceFd, { bigint: true })), '',
+    identity(statSync(join(root, 'target'), { bigint: true })) + (destination.includes('/new/') ? ',-' : '')],
     { stdio: ['pipe', 'pipe', 'inherit', rootFd, sourceFd] })
   closeSync(sourceFd)
   closeSync(rootFd)

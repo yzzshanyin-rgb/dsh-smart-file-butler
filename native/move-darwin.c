@@ -1,3 +1,4 @@
+#include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -18,7 +19,7 @@ enum { ROOT_FD = 3, SOURCE_FD = 4, MAX_COMPONENTS = 128 };
 enum {
   OK = 0, SOURCE_CHANGED = 1, TARGET_EXISTS = 2, DENIED = 3, UNSUPPORTED = 4,
   CROSS_VOLUME = 5, UNCERTAIN = 6, SANDBOX_UNAVAILABLE = 7, SANDBOX_SETUP_FAILED = 8,
-  INVALID_TARGET = 9,
+  INVALID_TARGET = 9, PARENT_CHANGED = 10,
 };
 enum { FILTER_NONE = 0, FILTER_PATH = 1 };
 
@@ -34,9 +35,40 @@ static bool relative_path(const char *path) {
   }
 }
 
+static bool normalized(const char *path, char out[1024]) {
+  CFStringRef input = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+  if (!input) return false;
+  CFMutableStringRef value = CFStringCreateMutableCopy(NULL, 0, input);
+  CFRelease(input);
+  if (!value) return false;
+  CFStringNormalize(value, kCFStringNormalizationFormD);
+  bool ok = CFStringGetCString(value, out, 1024, kCFStringEncodingUTF8);
+  CFRelease(value);
+  return ok;
+}
+
+static bool within_budget(const char *path, const char *root) {
+  char buf[1024];
+  long limit = fpathconf(ROOT_FD, _PC_PATH_MAX), name_limit = fpathconf(ROOT_FD, _PC_NAME_MAX);
+  if (!normalized(path, buf) || limit <= 0 || name_limit <= 0 ||
+      strlen(buf) >= (size_t)limit || strlen(path) >= 1024) return false;
+  int depth = 0;
+  const char *name = path + strlen(root) + 1;
+  if (!normalized(name, buf)) return false;
+  for (name = buf;;) {
+    const char *slash = strchr(name, '/');
+    size_t length = slash ? (size_t)(slash - name) : strlen(name);
+    if (length > 255 || length > (size_t)name_limit) return false;
+    if (!slash) return true;
+    if (++depth > MAX_COMPONENTS) return false;
+    name = slash + 1;
+  }
+}
+
 static bool matches_path(int fd, const char *path) {
-  char actual[1024];
-  return fcntl(fd, F_GETPATH, actual) == 0 && strcmp(path, actual) == 0;
+  char actual[1024], left[1024], right[1024];
+  return fcntl(fd, F_GETPATH, actual) == 0 && normalized(path, left) &&
+    normalized(actual, right) && !strcmp(left, right);
 }
 
 static void time_text(struct timespec time, char out[48]) {
@@ -74,37 +106,44 @@ static int error_status(int error) {
   }
 }
 
-static int open_directory(const char *path) {
-  return openat(ROOT_FD, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
-}
-
-static int ensure_parent(char *path, dev_t device) {
+static int ensure_parent(const char *root, char *path, dev_t device, char *pins, int *out, char ids[8192]) {
+  int parent = ROOT_FD;
+  char *leaf = path;
   for (char *slash = strchr(path, '/'); slash; slash = strchr(slash + 1, '/')) {
     *slash = '\0';
-    int folder = open_directory(path);
-    if (folder < 0 && errno == ENOENT) {
-      char *leaf = strrchr(path, '/');
-      int parent = ROOT_FD;
-      if (leaf) {
-        *leaf = '\0';
-        parent = open_directory(path);
-        *leaf = '/';
-      }
-      if (parent < 0) return error_status(errno);
-      const int made = mkdirat(parent, leaf ? leaf + 1 : path, 0700);
-      const int cause = errno;
-      if (parent != ROOT_FD) close(parent);
-      if (made < 0 && cause != EEXIST) return error_status(cause);
-      folder = open_directory(path);
+    char *pin = strsep(&pins, ",");
+    if (!pin || !*pin) return PARENT_CHANGED;
+    const bool create = !strcmp(pin, "-");
+    if (create) {
+      const int made = mkdirat(parent, leaf, 0700);
+      if (made < 0) return errno == EEXIST ? PARENT_CHANGED : error_status(errno);
     }
-    if (folder < 0) return error_status(errno);
+    int folder = openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
+    if (folder < 0) return PARENT_CHANGED;
     struct stat info;
-    const bool correct = fstat(folder, &info) == 0 && info.st_dev == device;
-    close(folder);
-    if (!correct) return CROSS_VOLUME;
+    if (fstat(folder, &info) < 0 || info.st_dev != device) return CROSS_VOLUME;
+    char actual[1024], id[64];
+    snprintf(id, sizeof id, "%ju:%ju", (uintmax_t)(uint32_t)device, (uintmax_t)info.st_ino);
+    if ((!create && strcmp(id, pin)) || snprintf(actual, sizeof actual, "%s/%s", root, path) >= (int)sizeof actual ||
+        !matches_path(folder, actual)) return PARENT_CHANGED;
+    size_t used = strlen(ids);
+    if (snprintf(ids + used, 8192 - used, "%s%s", used ? "," : "", id) >= (int)(8192 - used)) return INVALID_TARGET;
+    if (parent != ROOT_FD) close(parent);
+    parent = folder;
     *slash = '/';
+    leaf = slash + 1;
   }
+  if (pins && *pins) return PARENT_CHANGED;
+  *out = parent;
   return OK;
+}
+
+static bool parent_matches(int fd, const char *absolute) {
+  char path[1024];
+  size_t len = (size_t)(strrchr(absolute, '/') - absolute);
+  memcpy(path, absolute, len);
+  path[len] = '\0';
+  return matches_path(fd, path);
 }
 
 static int restrict_writes(const char *root, const char *src, const char *dst) {
@@ -179,47 +218,58 @@ static int probe(const char *root) {
 
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--probe") && argv[2][0] == '/') return probe(argv[2]);
-  if (argc != 5 || argv[1][0] != '/' || !relative_path(argv[2])) return DENIED;
+  if (argc != 7 || argv[1][0] != '/' || !relative_path(argv[2])) return DENIED;
   if (!relative_path(argv[3])) return INVALID_TARGET;
   const char *root = argv[1], *source = argv[2], *target = argv[3];
-  char from[2048], to[2048], target_copy[1024];
+  char from[2048], to[2048], target_copy[1024], source_copy[1024];
   if (snprintf(from, sizeof from, "%s/%s", root, source) >= (int)sizeof from ||
       snprintf(to, sizeof to, "%s/%s", root, target) >= (int)sizeof to) return INVALID_TARGET;
   struct statfs fs;
   if (fstatfs(ROOT_FD, &fs) < 0 || !supported_volume(&fs, fpathconf(ROOT_FD, _PC_CASE_SENSITIVE))) return UNSUPPORTED;
+  if (!within_budget(from, root) || !within_budget(to, root) || strchr(argv[5], '-')) return INVALID_TARGET;
   int result = restrict_writes(root, from, to);
   if (result != OK) return result;
 
   struct stat opened, current, root_info;
   char expected[256];
-  if (!matches_path(ROOT_FD, root) || !matches_path(SOURCE_FD, from) ||
+  if (!matches_path(ROOT_FD, root) ||
       fstat(ROOT_FD, &root_info) < 0 || fstat(SOURCE_FD, &opened) < 0 ||
       !S_ISREG(opened.st_mode) || !format_fingerprint(&opened, expected) ||
       strcmp(expected, argv[4])) return SOURCE_CHANGED;
   if (opened.st_dev != root_info.st_dev) return CROSS_VOLUME;
-  memcpy(target_copy, target, strlen(target) + 1);
-  result = ensure_parent(target_copy, root_info.st_dev);
+  int src, dst;
+  char src_ids[8192] = {0}, dst_ids[8192] = {0};
+  strcpy(source_copy, source);
+  strcpy(target_copy, target);
+  const char *name = strrchr(from, '/') + 1, *dest = strrchr(to, '/') + 1;
+  result = ensure_parent(root, source_copy, root_info.st_dev, argv[5], &src, src_ids);
+  if (result != OK) return result;
+  if (opened.st_nlink != 1 || !matches_path(SOURCE_FD, from)) return SOURCE_CHANGED;
+  result = ensure_parent(root, target_copy, root_info.st_dev, argv[6], &dst, dst_ids);
   if (result != OK) return result;
 
-  const int pinned = openat(ROOT_FD, source, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
+  const int pinned = openat(src, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
   if (pinned < 0) return error_status(errno);
   const bool unchanged = fstat(pinned, &current) == 0 && S_ISREG(current.st_mode) &&
     format_fingerprint(&current, expected) && !strcmp(expected, argv[4]) &&
-    matches_path(ROOT_FD, root) && matches_path(pinned, from);
+    matches_path(ROOT_FD, root) && current.st_nlink == 1 && matches_path(pinned, from);
   close(pinned);
   if (!unchanged) return SOURCE_CHANGED;
 
   const unsigned int flags = RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH;
-  if (renameatx_np(ROOT_FD, source, ROOT_FD, target, flags) < 0) return error_status(errno);
+  if (!parent_matches(src, from) || !parent_matches(dst, to)) return PARENT_CHANGED;
+  if (renameatx_np(src, name, dst, dest, flags) < 0) return error_status(errno);
   const int committed = openat(ROOT_FD, target, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
   if (committed < 0) return UNCERTAIN;
   const bool confirmed = fstat(committed, &current) == 0 && S_ISREG(current.st_mode) &&
     current.st_dev == opened.st_dev && current.st_ino == opened.st_ino &&
     current.st_size == opened.st_size && current.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec &&
     current.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec &&
-    matches_path(ROOT_FD, root) && matches_path(committed, to);
+    matches_path(ROOT_FD, root) && parent_matches(src, from) && parent_matches(dst, to) &&
+    current.st_nlink == 1 && matches_path(committed, to);
   close(committed);
   if (!confirmed) return UNCERTAIN;
   if (fstatat(ROOT_FD, source, &current, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) return UNCERTAIN;
+  puts(dst_ids);
   return OK;
 }

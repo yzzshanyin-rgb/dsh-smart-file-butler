@@ -22,6 +22,7 @@ export interface Root {
   id: string
   path: string
   identity: string
+  caseSensitive?: boolean
   maxDepth: number
   exclude: string[]
   shareMetadata: boolean
@@ -124,6 +125,7 @@ export interface Operation {
   size: number
   conflict?: string
   selected: boolean
+  parents?: { source: string[]; target: string[] }
   reversesId?: string
   contentDerived?: boolean
   privateDirectory?: string

@@ -29,7 +29,7 @@ if (result.status !== 0) process.exit(result.status ?? 1)
 if (platform === 'darwin') {
   const helper = spawnSync(process.env.CC || 'cc', [
     '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations', ...deployment,
-    join(root, 'native', 'move-darwin.c'), '-o', join(output, `move-${platform}-${process.arch}`),
+    join(root, 'native', 'move-darwin.c'), '-framework', 'CoreFoundation', '-o', join(output, `move-${platform}-${process.arch}`),
   ], { stdio: 'inherit' })
   if (helper.error) throw helper.error
   process.exitCode = helper.status ?? 1

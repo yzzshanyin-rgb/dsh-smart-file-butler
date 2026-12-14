@@ -15,6 +15,7 @@ type Entry = [string, 'directory' | 'file' | 'other' | 'error']
 interface NativePaths {
   openChild(fd: number, name: string, directory: boolean): number
   descriptorPath(fd: number): string
+  caseSensitive(fd: number): boolean
   mountId(fd: number): bigint
   tryLock(fd: number, shared: boolean): boolean
   listChildren(fd: number, limit: number): Entry[] & { truncated: boolean }
@@ -45,6 +46,7 @@ const helperFailure = new Map<number, [string, string]>([
   [6, ['SFB_NEEDS_RECOVERY', '移动结果待核实，请打开异常恢复。']],
   [7, ['SFB_SANDBOX_UNAVAILABLE', '当前 macOS 宿主禁止启用写入沙箱，仅可扫描和预览。']],
   [8, ['SFB_SANDBOX_SETUP_FAILED', '写入沙箱配置或自检失败，仅可扫描和预览。']],
+  [10, ['SFB_PARENT_CHANGED', '父目录的名称或身份已改变，请重新预览。']],
   [9, ['SFB_INVALID_TARGET', '目标路径超出安全移动所支持的长度或层级。']],
 ])
 
@@ -122,8 +124,12 @@ export class Guard {
     return this.#protectedPaths.some((parent) => within(parent, path.normalize('NFC').toLowerCase()))
   }
 
-  excluded(root: Pick<Root, 'path' | 'exclude'>, path: string, includeHidden = false) {
+  excluded(root: Pick<Root, 'path' | 'exclude' | 'caseSensitive'>, path: string, includeHidden = false) {
     const components = parts(path)
+    const normalize = (text: string) => {
+      const normalized = text.normalize('NFC')
+      return (root.caseSensitive ?? process.platform !== 'darwin') ? normalized : normalized.toLowerCase()
+    }
     return this.#protected(join(root.path, ...components)) ||
       components.some((part) => {
         const lower = part.toLowerCase()
@@ -131,9 +137,10 @@ export class Guard {
           /^\.env\./u.test(lower) || /\.(?:pem|key|p12|pfx|kdbx)$/u.test(lower) ||
           (!includeHidden && part.startsWith('.'))
       }) ||
-      root.exclude.some((pattern) =>
-        matchesGlob(path, pattern) ||
-        components.some((_, index) => matchesGlob(components.slice(0, index + 1).join('/'), pattern)))
+      root.exclude.some((pattern) => {
+        const glob = normalize(pattern).replace(/(?:\/\*\*)+$/u, '')
+        return components.some((_, index) => matchesGlob(normalize(components.slice(0, index + 1).join('/')), glob))
+      })
   }
 
   authorize(path: string) {
@@ -151,7 +158,7 @@ export class Guard {
     }
     const fd = this.#openAbsolute(canonicalPath)
     try {
-      return { path: canonicalPath, identity: identity(fstatSync(fd, { bigint: true })) }
+      return { path: canonicalPath, caseSensitive: this.#native.caseSensitive(fd), identity: identity(fstatSync(fd, { bigint: true })) }
     } finally {
       closeSync(fd)
     }
@@ -209,7 +216,13 @@ export class Guard {
     if ((!components.length && !directory) || this.excluded(root, path, true)) {
       throw new ButlerError('SFB_PATH_ESCAPE', '该位置不在可读范围内。')
     }
-    let fd = this.#openAbsolute(root.path)
+    let fd: number
+    try { fd = this.#openAbsolute(root.path) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new ButlerError('SFB_ROOT_UNAVAILABLE', '授权根目录不可用，请确认磁盘已挂载。', true)
+      }
+      throw error
+    }
     try {
       const stat = fstatSync(fd, { bigint: true })
       if (identity(stat) !== root.identity) {
@@ -326,15 +339,57 @@ export class Guard {
     }
   }
 
-  async move(root: Root, operation: Operation, lock: number) {
+  // An empty slot means this directory must be created by this batch.
+  parentIds(root: Root, path: string, missingAllowed: boolean) {
+    let parent = ''
+    let absent = false
+    return parts(path).slice(0, -1).map((name) => {
+      parent = join(parent, name)
+      if (absent) return ''
+      try {
+        const fd = this.open(root, parent, true)
+        try { return identity(fstatSync(fd, { bigint: true })) } finally { closeSync(fd) }
+      } catch (error) {
+        if (!missingAllowed || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        absent = true
+        return ''
+      }
+    })
+  }
+
+  preflight(root: Root, source: string, target: string) {
+    for (const path of [source, target]) {
+      const names = parts(path)
+      if (names.length > 129 || Buffer.byteLength(join(root.path, path).normalize('NFD')) >= 1024 ||
+          names.some((name) => Buffer.byteLength(name.normalize('NFD')) > 255 || Buffer.from(name).toString() !== name)) {
+        throw new ButlerError('SFB_INVALID_TARGET', '路径过长或层级过深，请缩短名称或目录后重新预览。')
+      }
+    }
+    const fd = this.open(root, source, false)
+    try {
+      if (fstatSync(fd).nlink !== 1) {
+        throw new ButlerError('SFB_HARDLINK_READ_ONLY', '此文件有多个硬链接，无法保证沙箱内安全往返，仅允许读取。')
+      }
+    } finally { closeSync(fd) }
+    return { source: this.parentIds(root, source, false), target: this.parentIds(root, target, true) }
+  }
+
+  async move(root: Root, operation: Operation, lock: number, created = new Map<string, string>()) {
     if (!root.allowWrite) throw new ButlerError('SFB_READ_ONLY_ROOT', '此目录为只读授权。')
     if (!canMove()) throw new ButlerError('SFB_PLATFORM_UNSUPPORTED', '当前平台只允许分析与预览。')
     const { source, target } = operation
-    if (!target || !parts(target, true).length || target === source ||
+    if (!target || !parts(target, !operation.reversesId).length || target === source ||
         this.excluded(root, source, true) || this.excluded(root, target, true)) {
       throw new ButlerError('SFB_PATH_ESCAPE', '源或目标超出授权范围。')
     }
 
+    const current = this.preflight(root, source, target)
+    const pins = operation.parents
+    const directories = parts(target).slice(0, -1).map((_, i, names) => names.slice(0, i + 1).join('/'))
+    const expected = pins?.target.map((id, i) => id || created.get(directories[i]!) || '')
+    if (!pins || !expected || JSON.stringify(current) !== JSON.stringify({ source: pins.source, target: expected })) {
+      throw new ButlerError('SFB_PARENT_CHANGED', '父目录已变化，请重新预览。')
+    }
     const rootFd = this.open(root, '', true)
     try {
       const sourceFd = this.open(root, source, false)
@@ -343,14 +398,18 @@ export class Guard {
         if (before !== operation.fingerprint) {
           throw new ButlerError('SFB_FILE_CHANGED', '原文件已变化，请重新扫描。', true)
         }
-        const status = await new Promise<number | null>((done) => {
-          const child = spawn(helper, [root.path, source, target, before], {
-            stdio: ['ignore', 'ignore', 'ignore', rootFd, sourceFd, lock],
+        let output = ''
+        const status = await new Promise<number | null>((done, reject) => {
+          const child = spawn(helper, [root.path, source, target, before, pins.source.join(','), expected.map((id) => id || '-').join(',')], {
+            stdio: ['ignore', 'pipe', 'ignore', rootFd, sourceFd, lock],
           })
           const kill = setTimeout(() => child.kill('SIGKILL'), 30_000)
           // `close` also follows a spawn error. Keep the lock and descriptors
           // alive until the process has stopped, even if it missed its timeout.
-          child.on('error', () => {})
+          child.stdout!.on('data', (chunk) => { if (output.length < 8192) output += chunk })
+          child.on('error', () => {
+            if (!child.pid) reject(new ButlerError('SFB_HELPER_NOT_STARTED', '安全移动组件未能启动，文件未移动。'))
+          })
           child.once('close', (code) => {
             clearTimeout(kill)
             done(code)
@@ -359,7 +418,11 @@ export class Guard {
         if (status === 0) {
           try {
             const after = this.status(root, target)
-            if (sameAfterMove(before, after)) return after
+            const parents = this.parentIds(root, target, false)
+            if (sameAfterMove(before, after) && parents.join(',') === output.trim()) {
+              parents.forEach((id, index) => created.set(directories[index]!, id))
+              return after
+            }
           } catch {
             // A successful syscall without a verified final state is unresolved.
           }
