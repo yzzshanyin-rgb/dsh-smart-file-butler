@@ -474,8 +474,22 @@ export class Guard {
   }
 
   async hash(root: Root, file: FileRecord, signal: AbortSignal | undefined, check: () => void) {
+    signal?.throwIfAborted()
     if (this.#hashing < 2) this.#hashing++
-    else await new Promise<void>((resolve) => { this.#hashWaiters.push(resolve) })
+    else await new Promise<void>((resolve, reject) => {
+      const start = () => {
+        signal?.removeEventListener('abort', cancel)
+        resolve()
+      }
+      const cancel = () => {
+        const index = this.#hashWaiters.indexOf(start)
+        if (index < 0) return
+        this.#hashWaiters.splice(index, 1)
+        reject(signal!.reason)
+      }
+      this.#hashWaiters.push(start)
+      signal?.addEventListener('abort', cancel, { once: true })
+    })
     try {
       signal?.throwIfAborted()
       check()

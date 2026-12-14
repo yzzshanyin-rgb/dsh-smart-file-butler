@@ -20,6 +20,22 @@ interface ScanOptions {
   computeHash?: boolean
 }
 
+type DuplicateResult = Awaited<ReturnType<Butler['duplicates']>>
+interface DuplicateJob {
+  jobId: string
+  owner: string
+  rootId: string
+  revision?: string
+  scanId: string
+  generation?: string
+  minSize: number
+  controller: AbortController
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'cancelled' | 'failed'
+  progress: { verified: number; candidates: number }
+  result?: DuplicateResult
+  expires?: number
+}
+
 interface Job {
   controller: AbortController
   finished: Promise<void>
@@ -32,6 +48,8 @@ export class Butler {
   readonly operations: Operations
   readonly #store: Store
   readonly #guard: Guard
+  readonly #duplicatesById = new Map<string, DuplicateJob>()
+  readonly #jobTimer: ReturnType<typeof setInterval>
   readonly #jobs = new Map<string, Job>()
   readonly #active = new Set<Promise<unknown>>()
   readonly #confirmations = new Map<string, { owner: string; root: string; digest: string; expires: number }>()
@@ -55,10 +73,12 @@ export class Butler {
     backup()
     this.#backupTimer = setInterval(backup, 3_600_000)
     this.#backupTimer.unref()
+    this.#jobTimer = setInterval(() => this.#pruneDuplicates(), 30_000).unref()
   }
 
   expireOwner(id: string) {
     for (const [key, grant] of this.#confirmations) if (grant.owner === id) this.#confirmations.delete(key)
+    this.#invalidateDuplicates((job) => job.owner === id)
     this.operations.expireOwner(id)
     if (!this.#closed) this.#store.expireOwner(id)
   }
@@ -69,7 +89,9 @@ export class Butler {
   }
 
   cleanIndex(rootId: string, id: string, generation: string | null) {
-    return this.#store.cleanIndex(rootId, id, generation)
+    const result = this.#store.cleanIndex(rootId, id, generation)
+    this.#invalidateDuplicates((job) => job.scanId === id)
+    return result
   }
 
   database() {
@@ -123,7 +145,8 @@ export class Butler {
 
   impact(id: string) {
     this.#root(id)
-    return { ...this.#store.impact(id), ai: [...this.#aiRequests.values()].filter((rootId) => rootId === id).length }
+    const duplicates = [...this.#duplicatesById.values()].filter((job) => job.rootId === id && !job.expires).length
+    return { ...this.#store.impact(id), duplicates, ai: [...this.#aiRequests.values()].filter((rootId) => rootId === id).length }
   }
 
   updateRoot(id: string, options: Partial<Pick<Root, 'maxDepth' | 'exclude' | 'shareMetadata' | 'allowWrite' | 'aiPrivacy'>> & { expectedRevision?: string }) {
@@ -157,6 +180,7 @@ export class Butler {
   }
 
   #abortAI(rootId?: string) {
+    this.#invalidateDuplicates((job) => !rootId || job.rootId === rootId)
     for (const [key, grant] of this.#confirmations) if (!rootId || grant.root === rootId) this.#confirmations.delete(key)
     for (const [controller, id] of this.#aiRequests) {
       if (!rootId || rootId === id) controller.abort(new ButlerError('SFB_AI_PRIVACY', '模型数据授权已变化，已停止请求。'))
@@ -408,20 +432,135 @@ export class Butler {
     return promise
   }
 
+  #invalidateDuplicates(invalid: (job: DuplicateJob) => boolean) {
+    for (const [id, job] of this.#duplicatesById) {
+      if (!invalid(job)) continue
+      job.controller.abort()
+      delete job.result
+      this.#duplicatesById.delete(id)
+    }
+  }
+
+  #validJob(job: DuplicateJob) {
+    const root = this.#store.root(job.rootId)
+    const scan = this.#store.scan(job.scanId)
+    return !this.#closed && !!root && !root.needsReauthorization && root.revision === job.revision &&
+      !!scan?.generation && scan.generation === job.generation && (!job.expires || job.expires > Date.now())
+  }
+
+  #pruneDuplicates() {
+    let results = 0, paths = 0, ended = 0
+    for (const job of [...this.#duplicatesById.values()].reverse()) {
+      if (!job.expires) continue
+      if (job.result) {
+        results++
+        paths += job.result.groups.reduce((sum, group) => sum + group.count, 0)
+      }
+      if (job.expires <= Date.now() || results > 5 || paths > 100_000 || ++ended > 64) {
+        this.#duplicatesById.delete(job.jobId)
+        delete job.result
+      }
+    }
+  }
+
+  #duplicateJob(owner: string, jobId: string) {
+    const job = this.#duplicatesById.get(jobId)
+    if (!job || job.owner !== owner || !this.#validJob(job)) {
+      if (job?.owner === owner) this.#invalidateDuplicates((item) => item === job)
+      throw new ButlerError('SFB_DUPLICATES_EXPIRED', '结果已过期，请重新检测。')
+    }
+    this.#duplicatesById.delete(jobId)
+    this.#duplicatesById.set(jobId, job)
+    return job
+  }
+
+  startDuplicates(owner: string, scanId: string, minSize = 0) {
+    const { root, scan } = this.#readyScan(scanId, false)
+    if (!scan.generation || !owner || !Number.isSafeInteger(minSize) || minSize < 0) throw changed()
+    for (const job of this.#duplicatesById.values()) {
+      if (job.owner === owner && job.scanId === scanId && job.minSize === minSize && !job.expires && this.#validJob(job)) {
+        return this.duplicateStatus(owner, job.jobId)
+      }
+    }
+    const job: DuplicateJob = { jobId: randomUUID(), owner, rootId: root.id, revision: root.revision, scanId,
+      generation: scan.generation, minSize, status: 'queued', controller: new AbortController(), progress: { verified: 0, candidates: 0 } }
+    if ([...this.#duplicatesById.values()].filter((job) => !job.expires).length >= 10) throw new ButlerError('SFB_BUSY', '已有查重任务排队。', true)
+    this.#duplicatesById.set(job.jobId, job)
+    this.#track(this.#runDuplicates(job))
+    return this.duplicateStatus(owner, job.jobId)
+  }
+
+  async #runDuplicates(job: DuplicateJob) {
+    const signal = job.controller.signal
+    try {
+      do {
+        await setImmediate(undefined, { signal })
+        if (!this.#validJob(job)) throw changed()
+        if ([...this.#duplicatesById.values()].filter((item) => item.status === 'running').length < 2) break
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      } while (true)
+      job.status = 'running'
+      const result = await this.#duplicates(job.scanId, job.minSize, 100_000, false, signal, job.progress)
+      signal.throwIfAborted()
+      if (!this.#validJob(job)) throw changed()
+      job.result = result
+      job.status = result.failed ? 'partial' : 'completed'
+    } catch {
+      job.status = signal.aborted ? 'cancelled' : 'failed'
+    } finally {
+      job.expires = Date.now() + 1_800_000
+      if (this.#duplicatesById.has(job.jobId)) {
+        this.#duplicatesById.delete(job.jobId)
+        this.#duplicatesById.set(job.jobId, job)
+        this.#pruneDuplicates()
+      }
+    }
+  }
+
+  duplicateStatus(owner: string, id: string, cancel = false) {
+    const job = this.#duplicateJob(owner, id)
+    if (cancel && !job.expires) { job.controller.abort(); job.status = 'cancelled' }
+    return { jobId: id, status: job.status, scanId: job.scanId, ...job.progress,
+      groupCount: job.result?.groupCount, failed: job.result?.failed }
+  }
+
+  duplicatePage(owner: string, id: string, offset: number, limit: number, groupId?: string, pathOffset = 0) {
+    const { result } = this.#duplicateJob(owner, id)
+    if (!result) throw new ButlerError('SFB_SCAN_NOT_READY', '查重尚未完成或已取消。')
+    const groups = groupId ? result.groups.filter((group) => group.id === groupId) : result.groups.slice(offset, offset + limit)
+    return { groupCount: result.groupCount, failed: result.failed, groups: groups.map(({ paths, ...group }) =>
+      ({ ...group, paths: paths.slice(pathOffset, pathOffset + 25) })) }
+  }
+
   duplicates(id: string, minSize = 0, maxGroups = 25, model = false, signal?: AbortSignal) {
     return this.#track(this.#duplicates(id, minSize, maxGroups, model, signal))
   }
 
-  async #duplicates(id: string, minSize: number, maxGroups: number, model: boolean, signal?: AbortSignal) {
-    const { root } = this.#readyScan(id, model)
+  async #duplicates(id: string, minSize: number, maxGroups: number, model: boolean, signal?: AbortSignal,
+    progress = { verified: 0, candidates: 0 }) {
+    const release = this.#store.holdScan(id)
+    try { return await this.#hashGroups(id, minSize, maxGroups, model, signal, progress) }
+    finally { release() }
+  }
+
+  async #hashGroups(id: string, minSize: number, maxGroups: number, model: boolean, signal: AbortSignal | undefined,
+    progress: { verified: number; candidates: number }) {
+    const { root, scan } = this.#readyScan(id, model)
     const visibility = this.#store.visibility(model)
     const sizes = new Map<number, FileRecord[]>()
+    let collected = 0
     for (const file of this.#visibleFiles(id, root, model)) {
+      if (++collected % 256 === 0) {
+        await setImmediate()
+        signal?.throwIfAborted()
+        this.#unchanged(root, model)
+      }
       if (file.size < minSize) continue
       const group = sizes.get(file.size) ?? []
       group.push(file)
       sizes.set(file.size, group)
     }
+    for (const files of sizes.values()) if (files.length > 1) progress.candidates += files.length
     const hashes = new Map<string, FileRecord[]>()
     const warnings: { path: string; code: string }[] = []
     let failed = 0
@@ -434,9 +573,14 @@ export class Butler {
       if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
       this.#unchanged(root, model)
     }
+    const recheck = () => {
+      check()
+      if (this.#store.scan(id)?.generation !== scan.generation || visibility !== this.#store.visibility(model)) throw changed()
+    }
     for (const candidates of sizes.values()) {
       if (candidates.length < 2) continue
       for (const file of candidates) {
+        if (progress.verified % 32 === 0) recheck()
         check()
         try {
           const hash = await this.#guard.hash(root, file, signal, check)
@@ -448,6 +592,7 @@ export class Butler {
           check()
           warn(file, error)
         }
+        progress.verified++
       }
     }
     const groups = []
@@ -476,7 +621,7 @@ export class Butler {
       })
     }
     check()
-    if (this.#store.visibility(model) !== visibility) throw changed()
+    recheck()
     groups.sort((a, b) => b.redundantBytes - a.redundantBytes || (a.id < b.id ? -1 : 1))
     return { groupCount: groups.length, groups: groups.slice(0, maxGroups), failed, warnings }
   }
@@ -684,6 +829,7 @@ export class Butler {
     this.#closed = true
     this.#abortAI()
     clearInterval(this.#backupTimer)
+    clearInterval(this.#jobTimer)
     const operations = this.operations.close()
     for (const job of this.#jobs.values()) job.controller.abort()
     await Promise.allSettled([...this.#jobs.values()].map((job) => job.finished).concat([...this.#active].map(async (job) => { await job })))

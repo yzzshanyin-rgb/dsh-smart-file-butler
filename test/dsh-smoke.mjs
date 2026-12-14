@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
@@ -33,6 +33,7 @@ try {
   if (diagnostics) await writeFile(join(stateDir, 'butler.sqlite3'), 'simulated database corruption')
   await writeFile(join(input, 'a.txt'), 'test only')
   await writeFile(join(input, 'b.txt'), 'test only')
+  if (process.env.SFB_TEST_RESTRICTED) await chmod(input, 0o500)
   await writeFile(patch, `- insert:\n    - id: smart-file-butler-probe\n      name: ${JSON.stringify(join(resolvedPath, 'test', 'dsh-probe.mjs'))}\n`)
   const env = {
     ...process.env, DSH_HOME: dshHome, XDG_CACHE_HOME: join(fixture, 'cache'),
@@ -88,6 +89,7 @@ try {
 } finally {
   if (host?.exitCode === null) host.kill('SIGTERM')
   if (exit) await exit
+  if (process.env.SFB_TEST_RESTRICTED) await chmod(input, 0o700)
   await rm(fixture, { recursive: true, force: true })
 }
 

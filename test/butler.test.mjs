@@ -290,3 +290,66 @@ test('规则版本阻止旧页面或无版本覆盖，允许负毫秒', async (t
   }
   assert.equal(butler.rules().length, 1)
 })
+
+test('125 组查重分页不重算、会话隔离、取消、过期与权限失效', async (t) => {
+  const { Guard } = await import('../dist/guard.js')
+  const { butler, rootPath } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  for (let i = 0; i < 125; i++) {
+    for (const name of ['a','b']) await writeFile(join(rootPath, name + i + '.txt'), String(i))
+  }
+  const run = await scan(butler, root)
+  const hash = t.mock.method(Guard.prototype, 'hash')
+  const start = () => butler.startDuplicates('a', run.id).jobId
+  const cancelled = start()
+  assert.equal(start(), cancelled)
+  assert.equal(butler.duplicateStatus('a', cancelled, true).status, 'cancelled')
+  await setTimeout(10)
+  assert.equal(hash.mock.callCount(), 0)
+  const id = start()
+  const done = async (job) => {
+    for (let i = 0; i < 300; i++) {
+      const status = butler.duplicateStatus('a', job)
+      if (status.status === 'completed' || status.status === 'partial') return status
+      await setTimeout(10)
+    }
+    assert.fail('查重超时')
+  }
+  assert.equal((await done(id)).groupCount, 125)
+  assert.throws(() => butler.duplicatePage('b', id, 0, 25), { code: 'SFB_DUPLICATES_EXPIRED' })
+  const groups = new Set()
+  for (let offset = 0; offset < 125; offset += 25) {
+    for (const group of butler.duplicatePage('a', id, offset, 25).groups) groups.add(group.id)
+  }
+  assert.equal(groups.size, 125)
+  assert.equal(hash.mock.callCount(), 250)
+  const future = Date.now() + 1_800_001
+  const clock = t.mock.method(Date, 'now', () => future)
+  assert.throws(() => butler.duplicatePage('a', id, 0, 25), { code: 'SFB_DUPLICATES_EXPIRED' })
+  clock.mock.restore()
+  await writeFile(join(rootPath, 'a0.txt'), 'changed')
+  const partial = start()
+  assert.equal((await done(partial)).status, 'partial')
+  assert.equal(butler.duplicatePage('a', partial, 0, 25).groupCount, 124)
+  butler.updateRoot(root.id, { expectedRevision: root.revision, allowWrite: true })
+  assert.throws(() => butler.duplicateStatus('a', partial), { code: 'SFB_DUPLICATES_EXPIRED' })
+})
+
+test('哈希槽排队时取消不打开文件，下一任务仍能获得槽', async (t) => {
+  const { Guard } = await import('../dist/guard.js')
+  const { butler, rootPath, config } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  await writeFile(join(rootPath, 'a.txt'), 'abc')
+  const run = await scan(butler, root)
+  const file = butler.search(run.id, {}).files[0]
+  const guard = new Guard(config.stateDir)
+  const open = t.mock.method(guard, 'open')
+  const hash = (signal) => guard.hash(root, file, signal, () => {})
+  const active = [hash(), hash()]
+  const stop = new AbortController()
+  const queued = hash(stop.signal)
+  stop.abort()
+  await assert.rejects(queued, { name: 'AbortError' })
+  await Promise.all([...active, hash()])
+  assert.equal(open.mock.callCount(), 3)
+})

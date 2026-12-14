@@ -244,9 +244,11 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'ai-preview': return butler.aiPreview(owner.id, uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel)
     case 'ai': return butler.aiSuggestion(uid(args.scanId), uid(args.fileId), integer(args.level, 0, 3) as PrivacyLevel, signal,
       owner.id, optional(args.token) ?? '')
-    case 'duplicates': {
-      return butler.duplicates(uid(args.scanId), integer(args.minSize, 0, Number.MAX_SAFE_INTEGER), limit)
-    }
+    case 'duplicates-start': return butler.startDuplicates(owner.id, uid(args.scanId), integer(args.minSize, 0, Number.MAX_SAFE_INTEGER))
+    case 'duplicates-status': return butler.duplicateStatus(owner.id, uid(args.jobId))
+    case 'duplicates-cancel': return butler.duplicateStatus(owner.id, uid(args.jobId), true)
+    case 'duplicates-page': return butler.duplicatePage(owner.id, uid(args.jobId), offset, limit, optional(args.groupId),
+      integer(args.pathOffset, 0, 100_000))
     case 'search': return butler.search(uid(args.scanId), { ...filters(args as Filters), offset, limit })
     case 'plan': {
       const mode = string(args.mode ?? 'category')

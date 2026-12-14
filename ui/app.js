@@ -7,7 +7,7 @@ const pageSize = 25
 const state = { view: 'overview', roots: [], root: null, scan: null, plan: null, batch: null, offset: 0 }
 const statuses = {
   pending: '等待中', running: '进行中', completed: '已完成', partial: '部分完成', failed: '失败',
-  cancelled: '已取消', skipped: '跳过', succeeded: '成功', undone: '已撤销',
+  queued: '排队中', cancelled: '已取消', skipped: '跳过', succeeded: '成功', undone: '已撤销',
   prepared: '已记录意图', needs_recovery: '待核实', MOVE: '移动', RENAME: '重命名', SKIP: '保留',
   missing: '不存在', matches: '与记录一致', differs: '与记录不同', unavailable: '无法读取', not_applicable: '—',
 }
@@ -240,8 +240,12 @@ async function startScan() {
   await view('scan', scan.id)
 }
 
+const duplicateJobs = new Map()
 async function scans(forDuplicates = false) {
+  const request = renderId
+  const rootId = state.root
   const info = await api('overview', { rootId: state.root })
+  if (request !== renderId) return el('div')
   const eligible = forDuplicates ? info.scans.filter((scan) => ['completed', 'partial'].includes(scan.status)) : info.scans
   const current = latest(eligible, state.scan)
   if (!current) return section(null, el('p', '此目录暂无扫描结果。'), button('扫描文件', startScan, 'primary'))
@@ -256,18 +260,57 @@ async function scans(forDuplicates = false) {
   const content = el('div')
   content.append(toolbar(field('扫描任务', picker), button('重新扫描', startScan)))
   if (forDuplicates) {
-    const results = state.fileDuplicates
-    content.append(section('完全重复的文件', toolbar(button('检测重复文件', async () => {
-      state.fileDuplicates = await api('duplicates', { scanId: current.id, limit: 100 })
-      await render()
-    }, 'primary')), results ? metrics(['重复组', results.groupCount], ['校验失败', results.failed]) : el('p', '对同大小文件比较完整内容。', 'muted')))
-    if (results) {
-      for (const group of results.groups) {
-        content.append(section(`${group.count} 个文件 · 理论可节省 ${bytes(group.redundantBytes)}`,
-          el('p', `建议保留 ${group.suggestedKeep}`, 'muted'),
-          add(el('ul'), ...group.paths.map((path) => el('li', path)))))
+    const key = rootId + '/' + current.id
+    const existing = duplicateJobs.get(key)
+    const minimum = input('number', existing?.minSize ?? 0)
+    minimum.min = '0'
+    const start = button('检测重复文件', async () => {
+      const minSize = +minimum.value
+      const result = await api('duplicates-start', { scanId: current.id, minSize })
+      duplicateJobs.set(key, { ...result, minSize })
+      if (request === renderId && current.id === state.scan && rootId === state.root) await page(0)
+    }, 'primary')
+    const header = section('完全重复的文件', toolbar(field('最小字节数', minimum), start),
+      el('p', '理论冗余，不代表实际可释放空间。硬链接只计一次。', 'muted'))
+    content.append(header)
+    if (!existing) return content
+    const { jobId } = existing
+    try {
+      const job = await api('duplicates-status', { jobId })
+      if (request !== renderId || current.id !== state.scan || job.scanId !== current.id) return content
+      header.append(el('p', `${pretty(job.status)} · ${job.candidates ? '已核验 ' + job.verified + ' / ' + job.candidates + ' 个候选文件' : '按大小分组'}`))
+      if (['queued','running'].includes(job.status)) {
+        start.disabled = true
+        header.append(button('停止查重', async () => {
+          await api('duplicates-cancel', { jobId })
+          if (request === renderId) await render()
+        }))
+        schedule()
       }
-      if (results.groupCount > results.groups.length) content.append(el('p', '界面展示前 100 组。', 'muted'))
+      if (!['completed','partial'].includes(job.status)) return content
+      const results = await api('duplicates-page', { jobId, offset: state.offset, limit: pageSize })
+      header.append(metrics(['重复组', results.groupCount], ['校验失败', results.failed]))
+      for (const group of results.groups) {
+        const paths = el('div')
+        const draw = (items, offset) => {
+          const load = async (pathOffset) => {
+            const result = await api('duplicates-page', { jobId, groupId: group.id, pathOffset })
+            if (request === renderId) draw(result.groups[0].paths, pathOffset)
+          }
+          paths.replaceChildren(add(el('ul'), ...items.map((path) => el('li', path))))
+          if (group.count > pageSize) paths.append(toolbar(
+            button('上一页路径', () => load(offset - pageSize), '', !offset),
+            button('下一页路径', () => load(offset + pageSize), '', offset + pageSize >= group.count)))
+        }
+        draw(group.paths, 0)
+        content.append(section(`${group.count} 个文件 · 理论冗余 ${bytes(group.redundantBytes)}`,
+          el('p', `建议保留 ${group.suggestedKeep}`, 'muted'), paths))
+      }
+      content.append(paging(results.groupCount))
+    } catch (error) {
+      if (error.code !== 'SFB_DUPLICATES_EXPIRED') throw error
+      if (duplicateJobs.get(key)?.jobId === jobId) duplicateJobs.delete(key)
+      header.append(el('p', error.message, 'error'))
     }
     return content
   }

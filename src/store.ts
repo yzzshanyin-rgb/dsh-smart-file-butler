@@ -624,6 +624,7 @@ export class Store {
   }
 
   holdScan(id: string) {
+    if (!/^[a-f0-9-]{36}$/u.test(id)) throw changed()
     const fd = this.guard.lock(join(this.path, 'scan-' + id + '.lock'), true)
     if (fd === undefined) throw new ButlerError('SFB_BUSY', '索引正在清理。', true)
     return () => closeSync(fd)
