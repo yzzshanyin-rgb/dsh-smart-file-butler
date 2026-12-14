@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { changed, digest, makeScope, rulesRevision } from './scope.js'
-import { closeSync, constants, openSync } from 'node:fs'
+import { summarizePlan } from './plans.js'
+import type { Filters } from './scope.js'
+import { changed, makeScope, rulesRevision } from './scope.js'
+import { closeSync, constants, openSync, statfsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Guard } from './guard.js'
@@ -44,12 +46,18 @@ export class Store {
       }
       if (version !== schemaVersion) {
         try {
-          if (version) this.#backup('migration')
+          if (version) {
+            const space = statfsSync(path)
+            const bytes = Number(db.prepare('PRAGMA page_count').get()?.page_count) * Number(db.prepare('PRAGMA page_size').get()?.page_size)
+            if (space.bavail * space.bsize < bytes * 4) throw new ButlerError('SFB_STATE_MIGRATION', '升级空间不足，请先释放磁盘空间。')
+            this.#backup('migration')
+          }
           this.transaction(() => {
             const current = this.#version()
             if (current === 0) this.#createIndexSchema()
             if (current < 2) this.#createJournalSchema()
             if (current < 3) this.#createPrivacySchema()
+            if (current < 4) this.#upgradeIndex()
           })
         } catch (error) {
           if (error instanceof ButlerError && error.code === 'SFB_BUSY') throw error
@@ -167,7 +175,7 @@ export class Store {
     this.#db.exec(`
       CREATE TABLE private_names (path TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(path, identity));
       CREATE INDEX private_name_identities ON private_names(identity);
-      PRAGMA user_version=${schemaVersion};
+      PRAGMA user_version=3;
     `)
     for (const row of this.#db.prepare(`
       SELECT j.data AS entry, b.data AS batch FROM operation_journal j JOIN batches b ON j.batch_id=b.id
@@ -178,8 +186,82 @@ export class Store {
     }
   }
 
-  transaction<T>(work: () => T) {
-    this.#db.exec('BEGIN IMMEDIATE')
+  #upgradeIndex() {
+    const db = this.#db
+    db.exec(`
+      ALTER TABLE entries ADD COLUMN file_id TEXT;
+      ALTER TABLE entries ADD COLUMN name_lower TEXT;
+      ALTER TABLE entries ADD COLUMN extension TEXT;
+      ALTER TABLE entries ADD COLUMN category TEXT;
+      ALTER TABLE entries ADD COLUMN size INTEGER;
+      ALTER TABLE entries ADD COLUMN modified_at INTEGER;
+      ALTER TABLE entries ADD COLUMN identity TEXT;
+      ALTER TABLE scans ADD COLUMN generation TEXT;
+      ALTER TABLE scans ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE scans ADD COLUMN summary TEXT;
+      ALTER TABLE plans ADD COLUMN summary TEXT;
+      ALTER TABLE plans ADD COLUMN scan_id TEXT;
+      CREATE TABLE instance (id INTEGER PRIMARY KEY CHECK(id=1), uuid TEXT NOT NULL, privacy INTEGER NOT NULL);
+      CREATE TRIGGER track_privacy AFTER INSERT ON private_names BEGIN UPDATE instance SET privacy=privacy+1; END;
+      CREATE TRIGGER remove_privacy AFTER DELETE ON private_names BEGIN UPDATE instance SET privacy=privacy+1; END;
+      CREATE TRIGGER update_privacy AFTER UPDATE ON private_names BEGIN UPDATE instance SET privacy=privacy+1; END;
+      CREATE TABLE recovery (
+        original_id TEXT PRIMARY KEY REFERENCES operation_journal(id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+        state TEXT NOT NULL, version INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        plan_id TEXT, follow_id TEXT, follow_batch TEXT, evidence TEXT
+      );
+      CREATE INDEX recovery_batch ON recovery(batch_id, state);
+      CREATE INDEX recovery_follow ON recovery(follow_id);
+      CREATE INDEX recovery_plan ON recovery(plan_id);
+    `)
+    db.prepare('INSERT INTO instance VALUES (1, ?, 0)').run(randomUUID())
+    const set = db.prepare(`UPDATE entries SET file_id=?,name_lower=?,extension=?,category=?,size=?,modified_at=?,identity=? WHERE rowid=?`)
+    const page = db.prepare('SELECT rowid,data FROM entries WHERE rowid>? ORDER BY rowid LIMIT 512')
+    let from = 0
+    for (;;) {
+      const entries = page.all(from)
+      if (!entries.length) break
+      for (const row of entries) {
+        const file = decode<FileRecord>(row.data)!
+        from = Number(row.rowid)
+        set.run(...scalars(file), from)
+      }
+    }
+    db.exec(`
+      CREATE INDEX entries_by_path ON entries(scan_id,kind,relative_path COLLATE BINARY);
+      CREATE INDEX entries_by_type ON entries(scan_id,kind,extension,relative_path COLLATE BINARY);
+      CREATE INDEX entries_by_category ON entries(scan_id,kind,category,relative_path COLLATE BINARY);
+      CREATE INDEX entries_by_time ON entries(scan_id,kind,modified_at);
+      CREATE UNIQUE INDEX entries_by_id ON entries(scan_id,file_id);
+      CREATE INDEX plans_by_scan ON plans(scan_id);
+    `)
+    for (const row of db.prepare('SELECT id,data FROM scans').all()) {
+      const scan = decode<Scan>(row.data)!
+      if (['completed','partial'].includes(scan.status)) {
+        const counts = this.counts(scan.id)
+        if (Object.values(counts).reduce((a,b) => a+b, 0) !== scan.files) throw new Error('scan count mismatch')
+        scan.generation = randomUUID()
+        db.prepare('UPDATE scans SET data=?,generation=?,sealed=1,summary=? WHERE id=?')
+          .run(JSON.stringify(scan), scan.generation, JSON.stringify(counts), scan.id)
+      }
+    }
+    const update = db.prepare('UPDATE plans SET scan_id=?,summary=? WHERE id=?')
+    for (const row of db.prepare('SELECT id,data FROM plans').iterate()) {
+      const plan = decode<Plan>(row.data)!
+      update.run(plan.scanId, planSummary(plan), plan.id)
+    }
+    db.prepare(`INSERT INTO recovery(original_id,batch_id,state,version,updated_at)
+      SELECT id,batch_id,CASE state WHEN 'needs_recovery' THEN 'uncertain' ELSE 'ready' END,1,?
+      FROM operation_journal WHERE state='needs_recovery' OR (state='skipped' AND json_extract(data,'$.code')='SFB_INTERRUPTED'
+        AND json_extract(data,'$.operation.selected')=1)`).run(Date.now())
+    if (db.prepare('PRAGMA foreign_key_check').get() || db.prepare('SELECT 1 FROM entries WHERE file_id IS NULL LIMIT 1').get() ||
+        db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') throw new Error('migration integrity')
+    db.exec('PRAGMA user_version=4')
+  }
+
+  transaction<T>(work: () => T, read = false) {
+    this.#db.exec(read ? 'BEGIN' : 'BEGIN IMMEDIATE')
     try {
       const result = work()
       if (result && typeof result === 'object' && 'then' in result && typeof result.then === 'function') {
@@ -217,20 +299,28 @@ export class Store {
       this.#db.prepare('UPDATE roots SET data=? WHERE id=?').run(JSON.stringify(root), root.id)
       this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(id)
       this.#db.prepare('DELETE FROM plans WHERE root_id=? AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)').run(id)
-      this.#db.prepare(`UPDATE scans SET cancel_requested=1, data=json_set(data,'$.invalidated',json('true'))
+      this.#db.prepare(`UPDATE scans SET cancel_requested=1, data=json_set(data,'$.invalidated',json('true'),'$.status',
+        CASE WHEN json_extract(data,'$.status') IN ('pending','running') THEN 'cancelled' ELSE json_extract(data,'$.status') END)
         WHERE root_id=? AND (? OR json_extract(data,'$.status') IN ('pending','running'))`).run(id, Number(rescan))
       return { root, changed: true }
     })
   }
 
   visibility(model: boolean) {
-    return model ? digest(this.#db.prepare('SELECT path,identity FROM private_names ORDER BY path,identity').all()) : 'local'
+    const row = this.#db.prepare('SELECT uuid,privacy FROM instance WHERE id=1').get()!
+    return String(row.uuid) + (model ? '/' + row.privacy : '')
   }
 
   checkPlan(plan: Plan) {
     const root = this.root(plan.rootId)
     if (!root || root.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录未授权。')
     if (plan.rootRevision !== root.revision) throw changed()
+    if (plan.retryBatchId) {
+      for (const op of plan.operations) {
+        const row = op.retryOfOperationId && this.resolution(op.retryOfOperationId)
+        if (!row || row.plan_id !== plan.id || row.state !== 'preview' || row.version !== op.retryVersion) throw this.staleRecovery()
+      }
+    }
     if (plan.undoBatchId) return
     if (rulesRevision(this.rules()) !== plan.ruleVersion) throw new ButlerError('SFB_RULES_STALE', '全局规则已更新，请重新预览。')
     if (plan.retryBatchId) return
@@ -252,8 +342,8 @@ export class Store {
       if (this.plan(plan.id)?.digest !== expected) throw new ButlerError('SFB_PLAN_MISMATCH', '计划已变化。')
       this.checkPlan(plan)
       if (plan.digest !== expected) this.#db.prepare('DELETE FROM approvals WHERE plan_id=?').run(plan.id)
-      this.#db.prepare('UPDATE plans SET data=?, expires_at=?, digest=? WHERE id=?')
-        .run(JSON.stringify(plan), plan.expiresAt, plan.digest, plan.id)
+      this.#db.prepare('UPDATE plans SET data=?, expires_at=?, digest=?, summary=? WHERE id=?')
+        .run(JSON.stringify(plan), plan.expiresAt, plan.digest, planSummary(plan), plan.id)
     })
   }
 
@@ -264,6 +354,7 @@ export class Store {
         throw new ButlerError('SFB_PLAN_MISMATCH', '计划不存在或已经更新。')
       }
       this.#db.prepare('DELETE FROM approvals WHERE plan_id=?').run(id)
+      this.releaseExpired()
       return { discarded: true }
     })
   }
@@ -297,7 +388,16 @@ export class Store {
     this.#db.prepare('INSERT INTO batches (id, plan_id, root_id, started_at, data) VALUES (?, ?, ?, ?, ?)')
       .run(batch.id, batch.planId, batch.rootId, batch.startedAt, JSON.stringify(batch))
     const stmt = this.#db.prepare('INSERT INTO operation_journal VALUES (?, ?, ?, ?, ?)')
-    entries.forEach((entry, index) => stmt.run(entry.operation.id, batch.id, index, entry.state, JSON.stringify(entry)))
+    entries.forEach((entry, index) => {
+      const op = entry.operation
+      stmt.run(op.id, batch.id, index, entry.state, JSON.stringify(entry))
+      if (!op.retryOfOperationId) return
+      const update = this.#db.prepare(`UPDATE recovery SET state=?,plan_id=NULL,follow_id=?,follow_batch=?,version=version+1,updated_at=?
+        WHERE original_id=? AND state='preview' AND version=? AND plan_id=?`)
+        .run(op.selected ? 'running' : 'ready', op.selected ? op.id : null, op.selected ? batch.id : null,
+          Date.now(), op.retryOfOperationId, op.retryVersion!, batch.planId)
+      if (!update.changes) throw this.staleRecovery()
+    })
   }
 
   activeBatches() {
@@ -351,6 +451,7 @@ export class Store {
     const rows = this.#db.prepare(`
       SELECT j.data AS entry, json_extract(b.data, '$.rootPath') AS root_path
         FROM operation_journal j JOIN batches b ON j.batch_id=b.id WHERE j.state='needs_recovery'
+          AND NOT EXISTS(SELECT 1 FROM recovery r WHERE r.original_id=j.id AND r.state='resolved_manual')
     `).all()
     return new Set(rows.flatMap((row) => {
       const operation = decode<JournalEntry>(row.entry)!.operation
@@ -359,15 +460,81 @@ export class Store {
     }))
   }
 
-  recoveryBatches(offset: number, limit: number) {
-    return this.#db.prepare(`
-      SELECT b.data FROM batches b WHERE b.finished_at IS NOT NULL AND (
-        json_extract(b.data, '$.interrupted')=1 OR EXISTS (
-          SELECT 1 FROM operation_journal j WHERE j.batch_id=b.id AND
-            (j.state='needs_recovery' OR json_extract(j.data, '$.code')='SFB_INTERRUPTED')
-        )
-      ) ORDER BY b.started_at DESC, b.id LIMIT ? OFFSET ?
-    `).all(limit, offset).map((row) => decode<Batch>(row.data)!)
+  staleRecovery() {
+    return new ButlerError('SFB_RECOVERY_STALE', '原操作的处理状态已变化，请重新查看。')
+  }
+
+  resolution(id: string) {
+    return this.#db.prepare('SELECT state,version,plan_id,follow_batch FROM recovery WHERE original_id=?').get(id)
+  }
+
+  releaseExpired() {
+    this.#db.prepare(`UPDATE recovery SET state='ready',plan_id=NULL,follow_id=NULL,version=version+1,updated_at=?
+      WHERE state='preview' AND follow_batch IS NULL
+        AND NOT EXISTS (SELECT 1 FROM batches WHERE plan_id=recovery.plan_id)
+        AND NOT EXISTS (SELECT 1 FROM plans WHERE id=recovery.plan_id AND expires_at>?)`).run(Date.now(), Date.now())
+  }
+
+  reserveRetry(plan: Plan) {
+    for (const op of plan.operations) {
+      const updated = this.#db.prepare(`UPDATE recovery SET state='preview',version=version+1,plan_id=?,follow_id=?,updated_at=?
+        WHERE original_id=? AND batch_id=? AND version=? AND state='ready'`)
+        .run(plan.id, op.id, Date.now(), op.retryOfOperationId!, plan.retryBatchId!, op.retryVersion! - 1)
+      if (!updated.changes) throw this.staleRecovery()
+    }
+  }
+
+  settle(batch: Batch, { operation: op, state, code }: JournalEntry) {
+    if (!op.selected) return
+    const uncertain = state === 'needs_recovery'
+    const ready = state === 'skipped' && code === 'SFB_INTERRUPTED'
+    const done = state === 'succeeded' || state === 'undone'
+    if (op.retryOfOperationId) {
+      // An uncertain follow-up owns its own freeze until its actual outcome is known.
+      this.#db.prepare(`UPDATE recovery SET state=?,version=version+1,updated_at=?,follow_batch=?,follow_id=?
+        WHERE original_id=? AND follow_id=? AND state IN ('running','tracking')`)
+        .run(uncertain ? 'tracking' : done ? 'resolved' : 'ready', Date.now(), uncertain ? batch.id : null,
+          uncertain ? op.id : null, op.retryOfOperationId, op.id)
+      if (!uncertain) {
+        this.#db.prepare("DELETE FROM recovery WHERE original_id=? AND state='uncertain'").run(op.id)
+        return
+      }
+    }
+    if (!uncertain && !ready && !batch.interrupted) return
+    const next = uncertain ? 'uncertain' : ready ? 'ready' : 'resolved'
+    this.#db.prepare(`INSERT INTO recovery(original_id,batch_id,state,version,updated_at) VALUES(?,?,?,1,?)
+      ON CONFLICT(original_id) DO UPDATE SET state=excluded.state,version=version+1,updated_at=excluded.updated_at
+      WHERE recovery.state='uncertain' AND excluded.state!='uncertain'`).run(op.id, batch.id, next, Date.now())
+  }
+
+  closeRecovery(id: string, version: number, manual: boolean, evidence: object) {
+    const update = this.#db.prepare(`UPDATE recovery SET state=?,version=version+1,updated_at=?,evidence=?
+      WHERE original_id=? AND version=? AND state=? AND follow_batch IS NULL AND plan_id IS NULL`)
+      .run(manual ? 'resolved_manual' : 'abandoned', Date.now(), JSON.stringify(evidence), id, version, manual ? 'uncertain' : 'ready')
+    if (!update.changes) throw this.staleRecovery()
+    if (manual) {
+      this.#db.prepare(`UPDATE recovery SET state='abandoned',version=version+1,updated_at=?,follow_id=NULL,follow_batch=NULL
+        WHERE state='tracking' AND follow_id=?`).run(Date.now(), id)
+      const item = this.journalEntry(id)!
+      const batch = this.batch(item.batchId)!
+      const affected = [item.data.operation.source, item.data.operation.target!].map((path) => pathKey(resolve(batch.rootPath, path)))
+      for (const root of this.roots()) {
+        if (!affected.some((path) => overlaps(pathKey(root.path), path))) continue
+        this.#db.prepare("UPDATE scans SET data=json_set(data,'$.invalidated',json('true')),cancel_requested=1 WHERE root_id=?").run(root.id)
+        this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(root.id)
+        this.#db.prepare('DELETE FROM plans WHERE root_id=? AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)').run(root.id)
+      }
+      this.releaseExpired()
+    }
+  }
+
+  recoveryBatches(offset: number, limit: number, processed = false) {
+    this.releaseExpired()
+    const states = processed ? "('resolved','resolved_manual','abandoned')" : "('ready','preview','running','uncertain')"
+    return this.#db.prepare(`SELECT b.data,count(*) AS items FROM batches b JOIN recovery r ON b.id=r.batch_id
+      WHERE b.finished_at IS NOT NULL AND r.state IN ${states}
+      GROUP BY b.id ORDER BY b.started_at DESC,b.id LIMIT ? OFFSET ?`)
+      .all(limit, offset).map((row) => ({ ...decode<Batch>(row.data)!, items: Number(row.items) }))
   }
 
   recordPrivateName(rootPath: string, operation: Operation) {
@@ -414,7 +581,10 @@ export class Store {
   cleanupHistory(before: number) {
     return Number(this.#db.prepare(`
       DELETE FROM batches WHERE finished_at <= ?
-        AND id NOT IN (SELECT batch_id FROM operation_journal WHERE state='needs_recovery')
+        AND id NOT IN (SELECT batch_id FROM recovery WHERE state NOT IN ('resolved','resolved_manual','abandoned'))
+        AND id NOT IN (SELECT follow_batch FROM recovery WHERE follow_batch IS NOT NULL)
+        AND id NOT IN (SELECT j.batch_id FROM operation_journal j LEFT JOIN recovery r ON j.id=r.original_id
+          WHERE j.state='needs_recovery' AND coalesce(r.state,'')!='resolved_manual')
     `).run(before).changes)
   }
 
@@ -453,6 +623,40 @@ export class Store {
     return scan
   }
 
+  holdScan(id: string) {
+    const fd = this.guard.lock(join(this.path, 'scan-' + id + '.lock'), true)
+    if (fd === undefined) throw new ButlerError('SFB_BUSY', '索引正在清理。', true)
+    return () => closeSync(fd)
+  }
+
+  capacity(rootId: string) {
+    return this.#db.prepare(`SELECT s.id, s.started_at, s.sealed, s.generation, json_extract(s.data,'$.status') AS status,
+        count(e.relative_path) AS entries, coalesce(sum(length(CAST(e.data AS BLOB))),0) AS bytes,
+        EXISTS(SELECT 1 FROM plans p WHERE p.scan_id=s.id AND p.expires_at>?) OR
+        EXISTS(SELECT 1 FROM batches b WHERE json_extract(b.data,'$.scanId')=s.id AND
+          (b.finished_at IS NULL OR EXISTS(SELECT 1 FROM recovery r WHERE r.batch_id=b.id AND
+            r.state IN ('running','preview','tracking','uncertain','ready')))) AS referenced
+      FROM scans s LEFT JOIN entries e ON s.id=e.scan_id WHERE s.root_id=? GROUP BY s.id ORDER BY s.started_at DESC`)
+      .all(Date.now(), rootId)
+  }
+
+  cleanIndex(rootId: string, id: string, generation: string | null) {
+    if (!/^[a-f0-9-]{36}$/u.test(id)) throw changed()
+    const fd = this.guard.lock(join(this.path, 'scan-' + id + '.lock'))
+    if (fd === undefined) throw new ButlerError('SFB_BUSY', '查重任务正在使用此扫描。', true)
+    try {
+      return this.transaction(() => {
+        if (!this.root(rootId) || this.root(rootId)?.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '请先授权目录。')
+        this.releaseExpired()
+        const row = this.capacity(rootId).find((item) => item.id === id)
+        if (!row || row.generation !== generation || row.referenced ||
+            !['partial','completed','cancelled','failed'].includes(String(row.status))) throw changed()
+        this.#db.prepare('DELETE FROM scans WHERE id=? AND root_id=?').run(id, rootId)
+        return { deleted: true }
+      })
+    } finally { closeSync(fd) }
+  }
+
   requestCancel(id: string) {
     return this.#db.prepare('UPDATE scans SET cancel_requested=1 WHERE id=?').run(id).changes !== 0
   }
@@ -472,14 +676,47 @@ export class Store {
 
   saveProgress(scan: Scan, batch: FileRecord[]) {
     this.transaction(() => {
-      if (scan.status === 'completed' || scan.status === 'partial') scan.generation = randomUUID()
-      const update = this.#db.prepare("UPDATE scans SET data=?, heartbeat=? WHERE id=? AND json_extract(data,'$.generation') IS NULL AND json_extract(data,'$.invalidated') IS NULL").run(JSON.stringify(scan), Date.now(), scan.id)
-      if (!update.changes && this.scan(scan.id)?.generation) throw changed()
-      if (update.changes) {
-        const insert = this.#db.prepare('INSERT INTO entries VALUES (?, ?, ?, ?)')
-        for (const record of batch) insert.run(scan.id, record.relativePath, record.kind, JSON.stringify(record))
+      const sealed = scan.status === 'completed' || scan.status === 'partial'
+      if (sealed) scan.generation = randomUUID()
+      const update = this.#db.prepare(`UPDATE scans SET data=?, heartbeat=?, generation=?, sealed=?
+        WHERE id=? AND sealed=0 AND json_extract(data,'$.invalidated') IS NULL`)
+        .run(JSON.stringify(scan), Date.now(), scan.generation ?? null, Number(sealed), scan.id)
+      if (!update.changes) {
+        if (this.scan(scan.id)?.generation) throw changed()
+        return
       }
+      const insert = this.#db.prepare(`INSERT INTO entries
+        (scan_id,relative_path,kind,data,file_id,name_lower,extension,category,size,modified_at,identity)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      for (const record of batch) insert.run(scan.id, record.relativePath, record.kind, JSON.stringify(record), ...scalars(record))
+      if (sealed) this.#db.prepare('UPDATE scans SET summary=? WHERE id=?').run(JSON.stringify(this.counts(scan.id)), scan.id)
     })
+  }
+
+  counts(id: string): Record<string, number> {
+    const cached = decode<Record<string, number>>(this.#db.prepare('SELECT summary FROM scans WHERE id=?').get(id)?.summary)
+    if (cached) return cached
+    return Object.fromEntries(this.#db.prepare(`SELECT category, count(*) AS n FROM entries
+      WHERE scan_id=? AND kind='file' GROUP BY category`).all(id).map((row) => [String(row.category), Number(row.n)]))
+  }
+
+  query(id: string, query: Filters, offset: number, limit: number) {
+    const clauses = ["scan_id=?", "kind='file'"]
+    const args: (string | number)[] = [id]
+    for (const [key, sql] of Object.entries({ name: 'instr(name_lower,?)>0', extension: 'extension=?',
+      category: 'category=?', minSize: 'size>=?', maxSize: 'size<=?', modifiedAfter: 'modified_at>=?', modifiedBefore: 'modified_at<=?' })) {
+      const value = query[key as keyof Filters]
+      if (value !== undefined) { clauses.push(sql); args.push(value) }
+    }
+    if (query.directory) {
+      clauses.push('relative_path>=? AND relative_path<?')
+      args.push(query.directory + '/', query.directory + '0')
+    }
+    const where = clauses.join(' AND ')
+    const total = Number(this.#db.prepare(`SELECT count(*) AS n FROM entries WHERE ${where}`).get(...args)?.n)
+    const files = limit > 0 ? this.#db.prepare(`SELECT data FROM entries WHERE ${where} ORDER BY relative_path COLLATE BINARY LIMIT ? OFFSET ?`)
+      .all(...args, limit, offset).map((row) => decode<FileRecord>(row.data)!) : []
+    return { total, files }
   }
 
   entries(scanId: string, filesOnly = false) {
@@ -491,7 +728,7 @@ export class Store {
 
   file(scanId: string, id: string) {
     return decode<FileRecord>(this.#db.prepare(`
-      SELECT data FROM entries WHERE scan_id=? AND kind='file' AND json_extract(data, '$.id')=? LIMIT 1
+      SELECT data FROM entries WHERE scan_id=? AND kind='file' AND file_id=? LIMIT 1
     `).get(scanId, id)?.data)
   }
 
@@ -524,8 +761,8 @@ export class Store {
   }
 
   plans(rootId: string, limit = 20) {
-    return this.#db.prepare('SELECT data FROM plans WHERE root_id=? AND expires_at>? ORDER BY expires_at DESC LIMIT ?')
-      .all(rootId, Date.now(), limit).map((row) => decode<Plan>(row.data)!)
+    return this.#db.prepare('SELECT summary FROM plans WHERE root_id=? AND expires_at>? ORDER BY expires_at DESC LIMIT ?')
+      .all(rootId, Date.now(), limit).map((row) => decode<Omit<Plan, 'operations'> & ReturnType<typeof summarizePlan>>(row.summary)!)
   }
 
   scans(rootId: string, limit = 20) {
@@ -536,8 +773,8 @@ export class Store {
   addPlan(plan: Plan) {
     this.#db.prepare(`DELETE FROM plans WHERE expires_at<=?
       AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)`).run(plan.createdAt)
-    this.#db.prepare('INSERT INTO plans VALUES (?, ?, ?, ?, ?)')
-      .run(plan.id, plan.rootId, plan.expiresAt, plan.digest, JSON.stringify(plan))
+    this.#db.prepare('INSERT INTO plans(id,root_id,expires_at,digest,data,scan_id,summary) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(plan.id, plan.rootId, plan.expiresAt, plan.digest, JSON.stringify(plan), plan.scanId, planSummary(plan))
   }
 
   close() {
@@ -549,6 +786,15 @@ export const pathKey = (path: string) => path.normalize('NFC').toLowerCase()
 
 export function overlaps(a: string, b: string) {
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
+}
+
+function scalars(file: FileRecord) {
+  return [file.id, file.name.toLowerCase(), file.extension, file.classification?.category ?? '其他',
+    file.size, file.modifiedAt, file.identity] as const
+}
+
+function planSummary({ operations, ...plan }: Plan) {
+  return JSON.stringify({ ...plan, ...summarizePlan(operations) })
 }
 
 function decode<T>(value: unknown) {

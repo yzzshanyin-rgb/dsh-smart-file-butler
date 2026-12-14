@@ -282,10 +282,21 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     }
     case 'batch-cancel': return { requested: butler.operations.cancel(uid(args.batchId)) }
     case 'reconcile': return butler.operations.reconcile(uid(args.batchId))
-    case 'recovery': return butler.recovery(offset, limit)
+    case 'recovery': return butler.recovery(offset, limit, boolean(args.processed))
+    case 'recovery-abandon': return butler.operations.abandon(uid(args.id), integer(args.version, 0, Number.MAX_SAFE_INTEGER), owner.id)
+    case 'recovery-observe': return butler.operations.observeManual(uid(args.id), owner.id)
+    case 'recovery-close': {
+      if (!boolean(args.checked) || !boolean(args.confirmed)) return invalid()
+      return butler.operations.closeManual(uid(args.id), owner.id, uid(args.token))
+    }
     case 'recovery-detail': return butler.operations.inspect(uid(args.batchId), offset, limit)
     case 'recovery-retry': return planPage(butler.operations.retryPreview(uid(args.batchId)))
     case 'undo': return planPage(butler.undoPreview(uid(args.batchId)))
+    case 'capacity': return butler.capacity(uid(args.rootId))
+    case 'index-clean': {
+      if (!boolean(args.confirmed)) return invalid()
+      return butler.cleanIndex(uid(args.rootId), uid(args.scanId), args.generation === null ? null : uid(args.generation))
+    }
     case 'database': return butler.database()
     case 'database-backup': return butler.backup()
     case 'database-verify': return checkBackup(butler.config.stateDir, string(args.name, 120))

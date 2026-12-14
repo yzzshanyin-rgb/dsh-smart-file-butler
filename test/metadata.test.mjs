@@ -212,7 +212,13 @@ test('内容生成的文件名在执行后重新扫描仍不进入 DSH 工具', 
   }
   await butler.close()
   const db = new DatabaseSync(join(folder, 'state', 'butler.sqlite3'))
-  db.exec('DROP TABLE private_names; PRAGMA user_version=2;')
+  db.exec(`DROP TABLE private_names; DROP TABLE recovery; DROP TABLE instance;
+    DROP INDEX entries_by_path; DROP INDEX entries_by_type; DROP INDEX entries_by_category; DROP INDEX entries_by_time;
+    DROP INDEX entries_by_id; DROP INDEX plans_by_scan;
+    ALTER TABLE plans DROP COLUMN scan_id; ALTER TABLE plans DROP COLUMN summary;
+    ALTER TABLE scans DROP COLUMN generation; ALTER TABLE scans DROP COLUMN sealed; ALTER TABLE scans DROP COLUMN summary;
+    ${['file_id','name_lower','extension','category','size','modified_at','identity'].map((name) => 'ALTER TABLE entries DROP COLUMN ' + name + ';').join(' ')}
+    PRAGMA user_version=2;`)
   db.close()
   const upgraded = new Butler(settings({ stateDir: join(folder, 'state') }))
   try {

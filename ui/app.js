@@ -207,9 +207,9 @@ function latest(list, id) {
 }
 
 async function overview() {
-  const recovery = await api('recovery', { limit: 1 })
+  const recovery = await api('recovery', { limit: 100 })
   const attention = recovery.length || state.database?.restored ? section('需要核对',
-    el('p', state.database?.restored ? '数据库已从备份恢复，请核对操作历史并重新确认目录权限。' : '有中断或待核实的整理批次。'),
+    el('p', state.database?.restored ? '数据库已从备份恢复，请核对操作历史并重新确认目录权限。' : `有 ${recovery.reduce((n, batch) => n + batch.items, 0)} 项待处理。`),
     button('打开异常恢复', () => view('recovery'))) : null
   if (!state.root) return add(el('div'), attention,
     section(null, el('p', '添加一个文件夹后即可开始扫描。'), button('添加目录', () => view('settings'), 'primary')))
@@ -547,6 +547,40 @@ async function planView() {
   return container
 }
 
+function resolutionAction(entry, batch) {
+  const status = entry.resolution
+  if (!status) return ''
+  const id = entry.operation.id
+  const root = state.roots.find((item) => item.id === batch.rootId)
+  if (status.state === 'resolved_manual') return '人工结案，结果未证实'
+  if (status.state === 'abandoned') return '本次不再整理'
+  if (status.state === 'resolved') return '已处理'
+  if (!root || root.needsReauthorization) return button('恢复授权', () => view('settings'))
+  if (status.state === 'running' || status.state === 'tracking') return button('查看进度', () => view('history', status.follow_batch))
+  if (status.state === 'preview') return button('继续审阅', async () => {
+    state.root = rootPicker.value = root.id
+    await view('plan', status.plan_id)
+  })
+  if (status.state === 'ready') return button('本次不再整理', async () => {
+    if (!confirm('放弃此项后不会自动重试，原文件和操作记录将保留。')) return
+    await api('recovery-abandon', { id, version: status.version })
+    await render()
+  })
+  if (entry.sourceState !== 'differs' || entry.targetState !== 'missing') return '待核实'
+  return button('人工核对', async () => {
+    const observed = await api('recovery-observe', { id })
+    const acknowledgement = checked('我已确认当前位置，放弃本条自动恢复')
+    const choice = await choose('请在访达核对原文件', add(el('div'), el('p', root.path),
+      el('p', `原位置 ${observed.source} · 内容或属性已变化，原大小 ${observed.originalSize} B，当前 ${observed.currentSize} B`),
+      el('p', `目标 ${observed.target} · 不存在`), acknowledgement.label),
+      [['cancel','取消'], ['continue','继续']])
+    if (choice !== 'continue' || !acknowledgement.control.checked) return
+    if (!confirm('仅结束本条核实？结果仍未证实，不计成功。该目录需要重新扫描。')) return
+    await api('recovery-close', { id, token: observed.token, checked: true, confirmed: true })
+    await render()
+  })
+}
+
 async function history(recovering = false) {
   const batchId = recovering ? state.recoveryBatch : state.batch
   if (!batchId) {
@@ -592,8 +626,8 @@ async function history(recovering = false) {
         rootPicker.value = root.id
         await view('plan', undo.id)
       }, 'primary') : null),
-    table(['原位置', '目标', '结果', '详情', ...(recovering ? ['原位置现在', '目标现在'] : [])], batch.entries.map((entry) =>
-      [entry.operation.source, entry.operation.target, pretty(entry.state), entry.code ?? date(entry.finishedAt),
+    table(['原位置', '目标', '结果', '详情', '处理状态', ...(recovering ? ['原位置现在', '目标现在'] : [])], batch.entries.map((entry) =>
+      [entry.operation.source, entry.operation.target, pretty(entry.state), entry.code ?? date(entry.finishedAt), resolutionAction(entry, batch),
         ...(recovering ? [pretty(entry.sourceState), pretty(entry.targetState)] : [])])),
     paging(batch.operationCount))
 }
@@ -623,10 +657,12 @@ async function recoveryView() {
     ])) : el('p', '没有可选备份。', 'muted'),
     state.restoreReady ? el('p', '已恢复数据库，请重启 DSH。', 'error') : null)
   if (database.degraded) return backups
-  const batches = await api('recovery', { offset: state.offset, limit: pageSize + 1 })
+  const batches = await api('recovery', { offset: state.offset, limit: pageSize + 1, processed: state.processed })
   return add(el('div'), section('中断与待核实批次',
+    toolbar(button('待处理', () => { state.processed = false; return page(0) }),
+      button('已处理', () => { state.processed = true; return page(0) })),
     batches.length ? table(['日期', '目录', '状态', '成功 / 未执行 / 待核实', ''], batches.slice(0, pageSize).map((batch) =>
-      [date(batch.startedAt), batch.rootPath, batch.interrupted ? '执行中断' : pretty(batch.status),
+      [date(batch.startedAt), batch.rootPath, `${pretty(batch.status)} · ${batch.items} 项${batch.interrupted ? '（曾中断）' : ''}`,
         `${batch.successCount} / ${batch.skippedCount} / ${batch.recoveryCount}`,
         button('检查批次', () => view('recovery', batch.id))])) : el('p', '暂无待核实或中断的批次。', 'muted'),
     toolbar(button('上一页', () => page(state.offset - pageSize), '', !state.offset),
@@ -737,6 +773,21 @@ function rootForm(root, capability) {
     }, 'danger') : null))
 }
 
+async function capacityView() {
+  const rootId = state.root
+  const scans = await api('capacity', { rootId })
+  return section('扫描索引容量', el('p', '估算值为索引记录字节数，不含 SQLite 索引开销。清理不会删除磁盘文件、隐私记录或操作证据。'),
+    table(['扫描日期','状态','条目','估算占用','操作'], scans.map((scan) => [
+      date(scan.started_at), pretty(scan.status), scan.entries, bytes(scan.bytes),
+      scan.referenced ? '预览、批次或恢复正在引用' : button('清理此索引', async () => {
+        if (!confirm(`确认清理 ${date(scan.started_at)} 的 ${scan.entries} 条索引？旧搜索和查重结果将失效。`)) return
+        await api('index-clean', { rootId, scanId: scan.id, generation: scan.generation, confirmed: true })
+        if (scan.id === state.scan) state.scan = state.search = null
+        await render()
+      }, 'danger', ['running','pending'].includes(scan.status)),
+    ])))
+}
+
 async function settingsView() {
   const { rules, rulesRevision } = await api('rules')
   const saveRules = async ({ rules: next }) => {
@@ -797,7 +848,7 @@ async function settingsView() {
         await render()
       }, 'primary')))
   }
-  return add(el('div'), rootForm(), root ? rootForm(root, capability) : null, section('默认保护',
+  return add(el('div'), root && !root.needsReauthorization && button('扫描索引容量', () => view('capacity')), rootForm(), root ? rootForm(root, capability) : null, section('默认保护',
     el('p', state.excluded.join('、'), 'muted'), el('p', `操作历史默认保留 ${state.retention} 天；待核实记录继续保留。`, 'muted')),
   section('分类规则', button('新增规则', () => openRule()), table(['规则', '优先级', '状态', '操作'], rules.map((rule) =>
     [rule.name, rule.priority, rule.enabled === false ? '停用' : '启用', toolbar(button('编辑', () => openRule(rule)),
@@ -828,7 +879,7 @@ function schedule() {
 async function render() {
   clearTimeout(poll)
   const id = ++renderId
-  const titles = { overview: '概览', scan: '扫描与分类', duplicates: '重复文件', plan: '整理预览',
+  const titles = { capacity: '索引容量', overview: '概览', scan: '扫描与分类', duplicates: '重复文件', plan: '整理预览',
     history: '操作历史', settings: '目录与规则', recovery: '异常恢复' }
   for (const option of document.querySelectorAll('nav button')) {
     if (option.dataset.view === state.view) option.setAttribute('aria-current', 'page')
@@ -837,7 +888,7 @@ async function render() {
   panel.setAttribute('aria-busy', 'true')
   try {
     const body = currentRoot()?.needsReauthorization && !['settings','recovery','history'].includes(state.view) ? await overview() :
-      state.view === 'recovery' ? await recoveryView() : state.view === 'settings' ? await settingsView()
+      state.view === 'capacity' ? await capacityView() : state.view === 'recovery' ? await recoveryView() : state.view === 'settings' ? await settingsView()
       : state.view === 'history' ? await history() :
       !state.root || state.view === 'overview' ? await overview() :
       state.view === 'scan' ? await scans() : state.view === 'duplicates' ? await scans(true) : await planView()

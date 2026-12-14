@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Guard } from './guard.js'
 import { ButlerError } from './types.js'
 
-export const schemaVersion = 3
+export const schemaVersion = 4
 const dbName = 'butler.sqlite3'
 const backupName = /^(daily|migration)-([0-9]{13})-[a-f0-9-]{36}\.sqlite3$/u
 const restoredName = /^restored-[a-f0-9-]{36}$/u
@@ -118,6 +118,22 @@ function verifyBackup(file: string) {
     if (version >= 2) expected.push('approvals', 'batches', 'operation_journal')
     if (version >= 3) expected.push('private_names')
     if (expected.some((name) => !names.has(name))) throw new Error('missing tables')
+    if (version >= 4) {
+      const required = {
+        entries: ['file_id','name_lower','extension','category','size','modified_at','identity'],
+        scans: ['generation','sealed','summary'], plans: ['scan_id','summary'], instance: ['uuid','privacy'],
+        recovery: ['original_id','batch_id','state','version','plan_id','follow_id','follow_batch','updated_at','evidence'],
+      }
+      for (const [table, columns] of Object.entries(required)) {
+        const actual = db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map((row) => row.name)
+        if (!names.has(table) || columns.some((column) => !actual.includes(column))) throw new Error('incomplete schema')
+      }
+      if (!db.prepare('SELECT uuid FROM instance WHERE id=1').get()?.uuid ||
+          db.prepare('SELECT 1 FROM scans WHERE sealed=1 AND (generation IS NULL OR summary IS NULL) LIMIT 1').get() ||
+          db.prepare('SELECT 1 FROM recovery r JOIN operation_journal j ON j.id=r.original_id WHERE j.batch_id!=r.batch_id LIMIT 1').get()) {
+        throw new Error('inconsistent index')
+      }
+    }
     return version
   } finally {
     db.close()
@@ -183,6 +199,11 @@ export function restoreBackup(path: string, name: string) {
         UPDATE scans SET data=json_set(data, '$.status', 'cancelled', '$.finishedAt', heartbeat), cancel_requested=1
           WHERE json_extract(data, '$.status') IN ('pending', 'running');`)
       if (version >= 2) db.exec('DELETE FROM approvals;')
+      if (version >= 4) {
+        db.prepare('UPDATE instance SET uuid=?').run(randomUUID())
+        db.exec(`UPDATE recovery SET state='ready',plan_id=NULL,follow_id=NULL,version=version+1
+          WHERE state='preview' AND follow_batch IS NULL AND NOT EXISTS(SELECT 1 FROM batches WHERE plan_id=recovery.plan_id)`)
+      }
       db.exec('COMMIT')
     } finally {
       db.close()

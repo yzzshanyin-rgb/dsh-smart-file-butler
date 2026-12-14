@@ -7,7 +7,7 @@ import { fingerprint, Guard, identity } from './guard.js'
 import { Operations } from './operations.js'
 import { changed, digest, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
 import type { Filters } from './scope.js'
-import { planFor, summarizePlan } from './plans.js'
+import { planFor } from './plans.js'
 import { Store } from './store.js'
 import { listBackups, stateDirectory } from './state.js'
 import { ButlerError, errorCode } from './types.js'
@@ -59,7 +59,17 @@ export class Butler {
 
   expireOwner(id: string) {
     for (const [key, grant] of this.#confirmations) if (grant.owner === id) this.#confirmations.delete(key)
+    this.operations.expireOwner(id)
     if (!this.#closed) this.#store.expireOwner(id)
+  }
+
+  capacity(rootId: string) {
+    this.#root(rootId)
+    return this.#store.capacity(rootId)
+  }
+
+  cleanIndex(rootId: string, id: string, generation: string | null) {
+    return this.#store.cleanIndex(rootId, id, generation)
   }
 
   database() {
@@ -71,8 +81,8 @@ export class Butler {
     return this.database()
   }
 
-  recovery(offset: number, limit: number) {
-    return this.#store.recoveryBatches(offset, limit)
+  recovery(offset: number, limit: number, processed = false) {
+    return this.#store.recoveryBatches(offset, limit, processed)
   }
 
   rootCapability(rootId: string) {
@@ -173,8 +183,8 @@ export class Butler {
     const scans = this.#store.scans(rootId)
     return {
       scans,
-      plans: this.#store.plans(rootId).map(({ operations, ...plan }) => ({
-        ...plan, ...summarizePlan(operations),
+      plans: this.#store.plans(rootId).map((plan) => ({
+        ...plan,
         batchId: this.#store.planForBatch(plan.id)?.id,
       })),
       history: this.#store.history(0, 1, rootId),
@@ -188,7 +198,12 @@ export class Butler {
   batch(id: string, offset = 0, limit = 25, model = false) {
     const batch = this.operations.batch(id)
     if (model) this.#root(batch.rootId, true)
-    return { ...batch, entries: this.#store.journal(id, offset, limit) }
+    if (!model) return { ...batch, entries: this.#store.journal(id, offset, limit).map((entry) =>
+      ({ ...entry, resolution: this.#store.resolution(entry.operation.id) })) }
+    const hide = this.privatePaths(batch.rootId)
+    const visible = this.#store.journal(id).filter(({ operation: op }) =>
+      !hide(op.source, op.fingerprint.split(':', 2).join(':')) && !(batch.kind === 'undo' && op.contentDerived))
+    return { ...batch, entries: visible.slice(offset, offset + limit) }
   }
 
   reportEntries(id: string) {
@@ -467,14 +482,20 @@ export class Butler {
   }
 
   classifications(id: string, offset = 0, limit = 25, model = false, mode: 'rules' | 'content' = 'rules') {
-    const { root, scan } = this.#readyScan(id, model)
-    const files = this.#visibleFiles(id, root, model)
-    const counts: Record<string, number> = {}
-    for (const file of files) {
-      const category = file.classification?.category ?? '其他'
-      counts[category] = (counts[category] ?? 0) + 1
-    }
-    const page = files.slice(offset, offset + limit)
+    const { root, scan, total, counts, page } = this.#store.transaction(() => {
+      const { root, scan } = this.#readyScan(id, model)
+      if (!model) {
+        const result = this.#store.query(id, {}, offset, limit)
+        return { root, scan, total: result.total, counts: this.#store.counts(id), page: result.files }
+      }
+      const files = this.#visibleFiles(id, root, true)
+      const counts: Record<string, number> = {}
+      for (const file of files) {
+        const category = file.classification?.category ?? '其他'
+        counts[category] = (counts[category] ?? 0) + 1
+      }
+      return { root, scan, total: files.length, counts, page: files.slice(offset, offset + limit) }
+    }, true)
     if (mode === 'content') {
       for (const file of page) {
         try {
@@ -487,7 +508,7 @@ export class Butler {
       }
       this.#unchanged(root, model)
     }
-    return { total: files.length, failed: model ? undefined : scan.failed, counts, files: page }
+    return { total, failed: model ? undefined : scan.failed, counts, files: page }
   }
 
   #candidate(scanId: string, fileId: string, level: PrivacyLevel) {
@@ -606,13 +627,19 @@ export class Butler {
   }
 
   search(id: string, query: Filters & { offset?: number; limit?: number }, model = false) {
-    const { root, scan } = this.#readyScan(id, model)
-    const filter = filters(query)
-    const version = this.#store.visibility(model)
-    const files = this.#visibleFiles(id, root, model).filter((file) => matchesFilter(file, filter))
-    const offset = query.offset ?? 0
-    return { total: files.length, files: files.slice(offset, offset + (query.limit ?? 25)),
-      scope: makeScope(root, scan, model, version, filter, files.length) }
+    return this.#store.transaction(() => {
+      const { root, scan } = this.#readyScan(id, model)
+      const filter = filters(query)
+      const version = this.#store.visibility(model)
+      const offset = query.offset ?? 0, limit = query.limit ?? 25
+      if (!model) {
+        const result = this.#store.query(id, filter, offset, limit)
+        return { ...result, scope: makeScope(root, scan, false, version, filter, result.total) }
+      }
+      const files = this.#visibleFiles(id, root, true).filter((file) => matchesFilter(file, filter))
+      return { total: files.length, files: files.slice(offset, offset + limit),
+        scope: makeScope(root, scan, true, version, filter, files.length) }
+    }, true)
   }
 
   createPlan(scanId: string, options: PlanOptions = {}, model = false, signal?: AbortSignal) {
@@ -626,7 +653,9 @@ export class Butler {
       if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
       this.#unchanged(root, model)
     }
-    const search = this.search(scanId, { ...options.scope?.filters, ...(!options.scope && options.filters), limit: this.config.maxFiles }, model)
+    const base = options.scope?.filters ?? { ...options.filters, extension: options.extension ?? options.filters?.extension,
+      category: options.category ?? options.filters?.category }
+    const search = this.search(scanId, { ...base, limit: 100_000 }, model)
     if (options.scope && (search.scope.scopeDigest !== options.scope.scopeDigest || options.scope.count !== search.total ||
         options.scope.kind !== search.scope.kind || options.scope.channel !== search.scope.channel)) throw changed()
     const extra = filters({ ...options.filters, extension: options.extension ?? options.filters?.extension, category: options.category ?? options.filters?.category })

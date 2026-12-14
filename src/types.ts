@@ -131,6 +131,8 @@ export interface Operation {
   conflict?: string
   selected: boolean
   parents?: { source: string[]; target: string[] }
+  retryOfOperationId?: string
+  retryVersion?: number
   reversesId?: string
   contentDerived?: boolean
   privateDirectory?: string

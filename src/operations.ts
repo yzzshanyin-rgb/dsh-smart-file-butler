@@ -17,6 +17,7 @@ export class Operations {
   readonly #lockPath: string
   #active?: { batchId: string; finished: Promise<void> }
   #closed = false
+  readonly #observations = new Map<string, { owner: string; id: string; hash: string; expires: number }>()
 
   constructor(
     readonly store: Store, readonly guard: Guard,
@@ -303,6 +304,7 @@ export class Operations {
     this.store.transaction(() => {
       batch.successCount = batch.failedCount = batch.skippedCount = batch.recoveryCount = 0
       let selectedSkipped = false
+      if (interrupted === 'SFB_INTERRUPTED') batch.interrupted = true
       for (const entry of this.store.journal(batch.id)) {
         if (entry.state === 'pending') {
           entry.state = 'skipped'
@@ -311,10 +313,10 @@ export class Operations {
         }
         if (entry.state === 'skipped' && entry.operation.selected) selectedSkipped = true
         this.#increment(batch, entry)
+        this.store.settle(batch, entry)
       }
       if (batch.finishedAt) batch.lastReconciledAt = Date.now()
       batch.finishedAt ??= Date.now()
-      if (interrupted === 'SFB_INTERRUPTED') batch.interrupted = true
       batch.status = batch.status === 'cancelled' || interrupted === 'SFB_CANCELLED' || this.store.batchCancelled(batch.id) ? 'cancelled' :
         batch.recoveryCount || batch.failedCount || selectedSkipped
           ? (batch.successCount ? 'partial' : 'failed') : 'completed'
@@ -373,7 +375,7 @@ export class Operations {
       const batch = this.batch(id)
       this.store.transaction(() => {
         for (const entry of this.store.journal(id)) {
-          if (entry.state === 'needs_recovery') this.store.saveEntry(this.#inspectRecovery(batch, entry))
+          if (entry.state === 'needs_recovery' && this.store.resolution(entry.operation.id)?.state !== 'resolved_manual') this.store.saveEntry(this.#inspectRecovery(batch, entry))
         }
       })
       this.#finish(batch, batch.interrupted ? 'SFB_INTERRUPTED' : undefined)
@@ -386,28 +388,102 @@ export class Operations {
   inspect(id: string, offset: number, limit: number) {
     const batch = this.batch(id)
     const root = this.store.root(batch.rootId)
+    this.store.releaseExpired()
     const entries = this.store.journal(id, offset, limit).map(({ operation, committedFingerprint, ...entry }) => {
       const { fingerprint, ...visible } = operation
       return {
-        ...entry, operation: visible, sourceState: this.#observe(root, operation.source, fingerprint).state,
+        ...entry, resolution: this.store.resolution(operation.id), operation: visible, sourceState: this.#observe(root, operation.source, fingerprint).state,
         targetState: this.#observe(root, operation.target, committedFingerprint ?? fingerprint, true).state,
       }
     })
     const canRetry = !!root && !root.needsReauthorization && !!batch.finishedAt && this.store.journal(id).some((row) =>
-      row.state === 'skipped' && row.code === 'SFB_INTERRUPTED' && row.operation.selected && row.operation.target)
+      row.state === 'skipped' && row.code === 'SFB_INTERRUPTED' && row.operation.selected && row.operation.target &&
+        ['ready','preview'].includes(String(this.store.resolution(row.operation.id)?.state)))
     return { ...batch, entries, canRetry }
   }
 
+  expireOwner(owner: string) {
+    for (const [key, item] of this.#observations) if (item.owner === owner) this.#observations.delete(key)
+  }
+
+  abandon(id: string, version: number, owner: string) {
+    return this.store.transaction(() => {
+      const row = this.store.journalEntry(id)
+      if (!owner || !row || row.data.state !== 'skipped' || row.data.code !== 'SFB_INTERRUPTED' ||
+          !this.store.root(this.batch(row.batchId).rootId) || !this.batch(row.batchId).finishedAt) throw this.store.staleRecovery()
+      this.store.closeRecovery(id, version, false, { actor: digestToken(owner), at: Date.now() })
+      return { abandoned: true }
+    })
+  }
+
+  #evidence(id: string) {
+    const entry = this.store.journalEntry(id)
+    const state = this.store.resolution(id)
+    if (!entry || entry.data.state !== 'needs_recovery' || state?.state !== 'uncertain' || this.store.activeBatches().length) {
+      throw this.store.staleRecovery()
+    }
+    const batch = this.batch(entry.batchId)
+    const root = this.store.root(batch.rootId)
+    const { source, target, fingerprint } = entry.data.operation
+    if (!root || root.needsReauthorization || !batch.finishedAt || !target || root.path !== batch.rootPath) throw this.store.staleRecovery()
+    const from = this.#observe(root, source, fingerprint)
+    const to = this.#observe(root, target, fingerprint, true)
+    const sameIdentity = from.actual?.split(':', 2).join(':') === fingerprint.split(':', 2).join(':')
+    if (from.state !== 'differs' || !sameIdentity || to.state !== 'missing') throw this.store.staleRecovery()
+    const version = Number(state.version)
+    return { version, source, target, original: fingerprint, observed: from.actual, revision: root.revision }
+  }
+
+  observeManual(id: string, owner: string) {
+    if (!owner) throw this.store.staleRecovery()
+    const evidence = this.#evidence(id)
+    const token = randomUUID()
+    while (this.#observations.size >= 128) this.#observations.delete(this.#observations.keys().next().value!)
+    this.#observations.set(token, { owner, id, hash: digestToken(JSON.stringify(evidence)), expires: Date.now() + 60_000 })
+    return { token, source: evidence.source, target: evidence.target, originalSize: evidence.original.split(':')[2],
+      currentSize: evidence.observed!.split(':')[2], sourceState: 'differs', targetState: 'missing' }
+  }
+
+  closeManual(id: string, owner: string, token: string) {
+    const grant = this.#observations.get(token)
+    if (!grant || grant.owner !== owner || grant.id !== id) throw this.store.staleRecovery()
+    this.#observations.delete(token)
+    const lock = this.guard.lock(this.#lockPath)
+    if (lock === undefined) throw new ButlerError('SFB_BUSY', '请等待正在执行的批次。', true)
+    try {
+      return this.store.transaction(() => {
+        const evidence = this.#evidence(id)
+        if (grant.expires <= Date.now() || grant.hash !== digestToken(JSON.stringify(evidence))) throw this.store.staleRecovery()
+        this.store.closeRecovery(id, evidence.version, true, { actor: digestToken(owner), reason: 'source_changed_target_missing',
+          observed: grant.hash, at: Date.now() })
+        return { state: 'resolved_manual' }
+      })
+    } finally { closeSync(lock) }
+  }
+
   retryPreview(id: string) {
+    return this.store.transaction(() => this.#retryPreview(id))
+  }
+
+  #retryPreview(id: string) {
+    this.store.releaseExpired()
     const batch = this.batch(id)
     const root = this.store.root(batch.rootId)
     if (!root || root.needsReauthorization || !batch.finishedAt) {
       throw new ButlerError('SFB_RECOVERY_REQUIRED', '需先结束批次并授权原目录。')
     }
-    const changes = this.store.journal(id).filter(({ state, code, operation }) =>
-      state === 'skipped' && code === 'SFB_INTERRUPTED' && operation.selected && operation.target)
+    const entries = this.store.journal(id)
+    for (const entry of entries) {
+      const state = this.store.resolution(entry.operation.id)
+      if (state?.state === 'preview') return this.store.plan(String(state.plan_id))!
+      if (state?.state === 'running') throw this.store.staleRecovery()
+    }
+    const changes = entries.filter(({ state, code, operation }) =>
+      state === 'skipped' && code === 'SFB_INTERRUPTED' && operation.selected && operation.target &&
+      this.store.resolution(operation.id)?.state === 'ready')
     if (!changes.length) throw new ButlerError('SFB_PLAN_EMPTY', '没有确认未执行的操作可供重新预览。')
-    const operations = changes.map(({ operation }) => ({ ...operation, id: randomUUID() }))
+    const operations = changes.map(({ operation }) => ({ ...operation, id: randomUUID(), retryOfOperationId: operation.id,
+      retryVersion: Number(this.store.resolution(operation.id)!.version) + 1 }))
     const createdAt = Date.now()
     const plan = editPlan(this.guard, root, sealPlan({
       id: randomUUID(), rootId: root.id, rootRevision: root.revision, retryBatchId: batch.id, scanId: batch.scanId, ruleVersion: batch.ruleVersion,
@@ -416,12 +492,8 @@ export class Operations {
       operationCount: operations.length, totalBytes: operations.reduce((sum, operation) => sum + operation.size, 0),
       ...(batch.reversesBatchId && { undoBatchId: batch.reversesBatchId }),
     }), [])
-    this.store.transaction(() => {
-      if (this.store.root(root.id)?.revision !== root.revision || !this.store.root(root.id)) {
-        throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录授权已变化。')
-      }
-      this.store.addPlan(plan)
-    })
+    this.store.reserveRetry(plan)
+    this.store.addPlan(plan)
     return plan
   }
 

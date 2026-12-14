@@ -25,6 +25,10 @@ try {
   const elapsed = performance.now() - startedAt
   assert.equal(result.status, 'completed')
   assert.equal(result.files, 10_000)
+  if (process.env.SFB_BENCH_QUERY === '1') {
+    const { benchmarkQueries } = await import('./query-benchmark.mjs')
+    benchmarkQueries(butler, work.id)
+  }
   const ramMib = Math.round(process.resourceUsage().maxRSS / 1024)
   if (process.env.SFB_BENCH_CI === '1') {
     assert.ok(elapsed <= 20_000, `10,000-file scan took ${Math.round(elapsed)} ms`)

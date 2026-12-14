@@ -141,3 +141,36 @@ test('升级锁争用返回暂忙，不触发损坏恢复', async (t) => {
   } finally { closeSync(lock) }
   await new Butler(settings({ stateDir })).close()
 })
+
+test('v4 索引按字面、目录段和时间筛选，不允许追加或清理在用索引', async (t) => {
+  const dir = await mkdtemp(join(resolvedPath, '.sfb-test-index-'))
+  const stateDir = join(dir, 'state')
+  const input = join(dir, 'input')
+  const { Store } = await import('../dist/store.js')
+  await mkdir(input)
+  const butler = new Butler(settings({ stateDir }))
+  const store = new Store(stateDir, new Guard(stateDir))
+  t.after(async () => { store.close(); await butler.close(); await rm(dir, { recursive: true, force: true }) })
+  const root = butler.authorize(input)
+  for (const name of ['文档','文档2']) {
+    await mkdir(join(input, name))
+    await writeFile(join(input, name, 'Ab%_.txt'), 'abc')
+  }
+  const scan = await butler.waitForScan(butler.startScan(root.id).id)
+  const filter = { name: 'B%_', directory: '文档', minSize: 3, maxSize: 3 }
+  const { files } = butler.search(scan.id, filter)
+  assert.equal(files.length, 1)
+  const time = files[0].modifiedAt
+  assert.equal(butler.search(scan.id, { ...filter, modifiedAfter: time, modifiedBefore: time, offset: 40 }).total, 1)
+  assert.equal(butler.search(scan.id, { ...filter, modifiedBefore: time - 1 }).total, 0)
+  const generation = scan.generation
+  assert.throws(() => store.saveProgress({ ...scan }, []), { code: 'SFB_SCOPE_CHANGED' })
+  const plan = await butler.createPlan(scan.id)
+  const clean = () => butler.cleanIndex(root.id, scan.id, generation)
+  assert.throws(clean, { code: 'SFB_SCOPE_CHANGED' })
+  butler.operations.discard(plan.id, plan.digest)
+  const unlock = store.holdScan(scan.id)
+  try { assert.throws(clean, { code: 'SFB_BUSY' }) } finally { unlock() }
+  assert.equal(clean().deleted, true)
+  assert.equal(await readFile(join(input, '文档', 'Ab%_.txt'), 'utf8'), 'abc')
+})
