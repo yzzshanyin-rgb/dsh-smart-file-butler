@@ -174,6 +174,12 @@ export interface Batch {
   finishedAt?: number
   status: BatchState
   interrupted?: boolean
+  lastReconciledAt?: number
+  rootRevision?: string
+  selectedCount?: number
+  listedCount?: number
+  unselectedCount?: number
+  blockedCount?: number
   operationCount: number
   successCount: number
   failedCount: number
@@ -183,6 +189,7 @@ export interface Batch {
 
 export interface Approval {
   tokenHash: string
+  rootRevision?: string
   planId: string
   planDigest: string
   ownerId: string

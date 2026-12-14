@@ -226,6 +226,10 @@ for (const point of ['before-move', 'after-move', 'native-after-move']) {
     const moved = point !== 'before-move'
     assert.equal(entry.state, moved ? 'succeeded' : 'skipped')
     assert.ok(batch.finishedAt)
+    assert.equal(batch.status, moved ? 'completed' : 'failed')
+    const observed = reopened.operations.reconcile(batch.id)
+    assert.equal(observed.finishedAt, batch.finishedAt)
+    assert.ok(observed.lastReconciledAt >= batch.finishedAt)
     assert.equal(reopened.recovery(0, 25)[0].id, batch.id)
     const check = reopened.operations.inspect(batch.id, 0, 25)
     assert.equal(check.entries[0].sourceState, moved ? 'missing' : 'matches')
@@ -429,4 +433,21 @@ test('路径长度包括终止符，在边界内往返，超出即保留', moveO
     assert.equal(await readFile(join(rootPath, 'a.txt'), 'utf8'), 'content')
     scan.id = (await butler.waitForScan(butler.startScan(root.id).id)).id
   }
+})
+
+test('持锁窗口已提交的同一批准只返回原回执，取消复核保留原状态', moveOptions, async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  await writeFile(join(rootPath, 'a.txt'), 'a')
+  const plan = await planned(butler, root)
+  const other = new Butler(config)
+  t.after(() => other.close())
+  const { token } = butler.operations.approve(plan.id, plan.digest, subject)
+  const batch = butler.operations.start(plan.id, plan.digest, token, subject)
+  assert.equal(other.operations.start(plan.id, plan.digest, token, subject).id, batch.id)
+  assert.equal(other.history().length, 1)
+  other.operations.cancel(batch.id)
+  const result = await butler.operations.wait(batch.id)
+  assert.equal(other.operations.reconcile(batch.id).status, 'cancelled')
+  assert.equal(other.operations.batch(batch.id).finishedAt, result.finishedAt)
+  assert.equal(other.batch(batch.id).entries.length, 1)
 })

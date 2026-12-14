@@ -92,7 +92,7 @@ export class Operations {
       const createdAt = Date.now()
       const expiresAt = Math.min(plan.expiresAt, createdAt + 90_000)
       this.store.addApproval({
-        tokenHash: digestToken(token), planId, planDigest: plan.digest, ownerId,
+        tokenHash: digestToken(token), rootRevision: checkedRoot.revision, planId, planDigest: plan.digest, ownerId,
         rootId: plan.rootId, createdAt, expiresAt,
       })
       return { token, expiresAt }
@@ -107,35 +107,48 @@ export class Operations {
     return root
   }
 
+  receipt(planId: string, expectedDigest: string, token: string, ownerId: string) {
+    const record = this.store.approval(digestToken(token))
+    if (!record || record.data.ownerId !== ownerId || record.data.planId !== planId) {
+      throw new ButlerError('SFB_APPROVAL_REQUIRED', '审批无效或归属其他用户。')
+    }
+    const { data, batchId } = record
+    if (data.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
+    if (data.planDigest !== expectedDigest || this.store.planSummary(planId)?.digest !== expectedDigest) {
+      if (!this.store.planSummary(planId)) throw new ButlerError('SFB_PLAN_NOT_FOUND', '计划不存在或授权已撤销。')
+      throw new ButlerError('SFB_PLAN_MISMATCH', '预览已变化，请重新确认。')
+    }
+    if (this.writable(data.rootId).revision !== data.rootRevision) {
+      throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录权限已变化。')
+    }
+    return batchId ? this.batch(batchId) : null
+  }
+
   start(planId: string, expectedDigest: string, token: string, ownerId: string) {
     if (this.#closed) throw new ButlerError('SFB_CANCELLED', '插件正在卸载。')
     if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) {
       throw new ButlerError('SFB_APPROVAL_REQUIRED', '需要可信用户确认。')
     }
     const hash = digestToken(token)
-    const verifyApproval = () => {
-      const approval = this.store.approval(hash)
-      if (!approval || approval.data.ownerId !== ownerId || approval.data.planId !== planId) {
-        throw new ButlerError('SFB_APPROVAL_REQUIRED', '审批无效或归属其他用户。')
-      }
-      if (approval.data.planDigest !== expectedDigest) {
-        throw new ButlerError('SFB_PLAN_MISMATCH', '预览已变化，请重新确认。')
-      }
-      return approval
-    }
-    const currentApproval = verifyApproval()
-    const previous = currentApproval.batchId
-    if (previous) return this.batch(previous)
-    if (currentApproval.data.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
+    const receipt = () => this.receipt(planId, expectedDigest, token, ownerId)
+    const previous = receipt()
+    if (previous) return previous
     const checkedRoot = this.writable(this.#plan(planId, expectedDigest).rootId)
     this.#writableCapability(checkedRoot)
     const lock = this.guard.lock(this.#lockPath)
-    if (lock === undefined) throw new ButlerError('SFB_BUSY', '另一个整理批次正在执行。', true)
+    if (lock === undefined) {
+      const prior = receipt()
+      if (prior) return prior
+      throw new ButlerError('SFB_BUSY', '另一个整理批次正在执行，请先查询原审批状态。', true)
+    }
     try {
+      const prior = receipt()
+      if (prior) { closeSync(lock); return prior }
       this.#recoverInterrupted()
-      const batch = this.store.transaction(() => {
-        const approval = verifyApproval().data
-        if (approval.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
+      const outcome = this.store.transaction(() => {
+        const existing = receipt()
+        if (existing) return { existing }
+        const approval = this.store.approval(hash)!.data
         const plan = this.#plan(planId, expectedDigest)
         const root = this.#checkRoot(plan.rootId, checkedRoot)
         if (root.id !== approval.rootId) throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
@@ -148,6 +161,9 @@ export class Operations {
           id: randomUUID(), planId, planDigest: plan.digest, rootId: root.id, rootPath: root.path,
           scanId: plan.scanId, ruleVersion: plan.ruleVersion, startedAt: Date.now(),
           kind: plan.undoBatchId ? 'undo' : 'organize', reversesBatchId: plan.undoBatchId,
+          rootRevision: root.revision, selectedCount: selected.length, listedCount: plan.operations.length,
+          unselectedCount: plan.operations.filter((op) => op.type !== 'SKIP' && !op.selected).length,
+          blockedCount: plan.operations.filter((op) => op.type === 'SKIP').length,
           status: 'running', operationCount: plan.operations.length, successCount: 0, failedCount: 0,
           skippedCount: plan.operations.length - selected.length, recoveryCount: 0,
         }
@@ -156,8 +172,10 @@ export class Operations {
           code: operation.selected ? undefined : operation.conflict,
         })))
         this.store.consumeApproval(hash, batch.id)
-        return batch
+        return { batch }
       })
+      if (outcome.existing) { closeSync(lock); return outcome.existing }
+      const { batch } = outcome
       const finished = setImmediate().then(() => this.#run(batch, lock)).finally(() => {
         closeSync(lock)
         this.#active = undefined
@@ -215,6 +233,7 @@ export class Operations {
         const admitted = this.store.transaction(() => {
           if (this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite) return
           const root = this.writable(batch.rootId)
+          if (root.revision !== batch.rootRevision) return
           try {
             const plan = this.store.planSummary(batch.planId)
             if (!plan || plan.root_id !== root.id || plan.digest !== batch.planDigest) {
@@ -261,7 +280,8 @@ export class Operations {
           break
         }
       }
-      const cancelled = this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite
+      const cancelled = this.#closed || this.store.batchCancelled(batch.id) || !this.store.root(batch.rootId)?.allowWrite ||
+        this.store.root(batch.rootId)?.revision !== batch.rootRevision
       this.#finish(batch, cancelled ? 'SFB_CANCELLED' : stopCode)
     } catch {
       // Keep prepared operations durable. Recovery checks their paths after
@@ -290,10 +310,11 @@ export class Operations {
         if (entry.state === 'skipped' && entry.operation.selected) selectedSkipped = true
         this.#increment(batch, entry)
       }
-      batch.finishedAt = Date.now()
+      if (batch.finishedAt) batch.lastReconciledAt = Date.now()
+      batch.finishedAt ??= Date.now()
       if (interrupted === 'SFB_INTERRUPTED') batch.interrupted = true
-      batch.status = interrupted === 'SFB_CANCELLED' ? 'cancelled' :
-        batch.recoveryCount || batch.failedCount || selectedSkipped || interrupted
+      batch.status = batch.status === 'cancelled' || interrupted === 'SFB_CANCELLED' || this.store.batchCancelled(batch.id) ? 'cancelled' :
+        batch.recoveryCount || batch.failedCount || selectedSkipped
           ? (batch.successCount ? 'partial' : 'failed') : 'completed'
       this.store.saveBatch(batch)
     })
@@ -303,31 +324,30 @@ export class Operations {
     })
   }
 
+  #observe(root: Root | undefined, path: string | null, expected: string, target = false) {
+    if (!path) return { state: 'not_applicable' }
+    if (!root || root.needsReauthorization) return { state: 'unavailable' }
+    try {
+      const actual = this.guard.status(root, path)
+      const matches = target ? sameAfterMove(expected, actual) : expected === actual
+      return { state: matches ? 'matches' : 'differs', actual }
+    } catch (error) {
+      return { state: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable' }
+    }
+  }
+
   #inspectRecovery(batch: Batch, entry: JournalEntry) {
     const unresolved: JournalEntry = {
       ...entry, state: 'needs_recovery', code: 'SFB_NEEDS_RECOVERY', finishedAt: Date.now(),
     }
     const root = this.store.root(batch.rootId)
     if (!root || root.needsReauthorization || !entry.operation.target) return unresolved
-    const probe = (path: string) => {
-      try {
-        return this.guard.status(root, path)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-        throw error
-      }
-    }
-    try {
-      const from = probe(entry.operation.source)
-      const to = probe(entry.operation.target)
-      if (!from && to && sameAfterMove(entry.operation.fingerprint, to)) {
-        return this.#result(batch, entry, to)
-      }
-      if (from === entry.operation.fingerprint && !to) {
-        return { ...entry, state: 'skipped', code: 'SFB_INTERRUPTED', finishedAt: Date.now() } as JournalEntry
-      }
-    } catch {
-      return unresolved
+    const { source, target, fingerprint } = entry.operation
+    const from = this.#observe(root, source, fingerprint)
+    const to = this.#observe(root, target, fingerprint, true)
+    if (from.state === 'missing' && to.state === 'matches') return this.#result(batch, entry, to.actual!)
+    if (from.state === 'matches' && to.state === 'missing') {
+      return { ...entry, state: 'skipped', code: 'SFB_INTERRUPTED', finishedAt: Date.now() } as JournalEntry
     }
     return unresolved
   }
@@ -364,21 +384,11 @@ export class Operations {
   inspect(id: string, offset: number, limit: number) {
     const batch = this.batch(id)
     const root = this.store.root(batch.rootId)
-    const state = (path: string | null, expected?: string) => {
-      if (!path) return 'not_applicable'
-      if (!root || root.needsReauthorization) return 'unavailable'
-      try {
-        const actual = this.guard.status(root, path)
-        return expected && sameAfterMove(expected, actual) ? 'matches' : 'differs'
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable'
-      }
-    }
     const entries = this.store.journal(id, offset, limit).map(({ operation, committedFingerprint, ...entry }) => {
       const { fingerprint, ...visible } = operation
       return {
-        ...entry, operation: visible, sourceState: state(operation.source, fingerprint),
-        targetState: state(operation.target, committedFingerprint ?? fingerprint),
+        ...entry, operation: visible, sourceState: this.#observe(root, operation.source, fingerprint).state,
+        targetState: this.#observe(root, operation.target, committedFingerprint ?? fingerprint, true).state,
       }
     })
     const canRetry = !!root && !root.needsReauthorization && !!batch.finishedAt && this.store.journal(id).some((row) =>
