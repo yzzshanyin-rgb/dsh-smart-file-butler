@@ -27,7 +27,12 @@ async function probe(ctx, signal) {
   }
 
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (tools.every((name) => ctx.tools.get(name))) break
+    try {
+      if (tools.every((name) => ctx.tools.get(name))) break
+    } catch (error) {
+      // DSH 0.3 mounts the native registry separately from the tools service.
+      if (error.code !== 'TOOL_REGISTRY_UNAVAILABLE') throw error
+    }
     await setTimeout(50, undefined, { signal })
   }
   assert.ok(tools.every((name) => ctx.tools.get(name)), '缺少 DSH 工具注册')

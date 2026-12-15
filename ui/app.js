@@ -38,6 +38,9 @@ async function api(action, args = {}, signal) {
   })
   const content = await response.json().catch(() => ({}))
   if (!response.ok) {
+    if (!content.error && [401, 403].includes(response.status)) {
+      throw Object.assign(new Error('DSH 未授权此请求，请刷新页面并重新登录。'), { code: 'SFB_FORBIDDEN' })
+    }
     const { code, category, hint, retryable, message } = content.error ?? {}
     throw Object.assign(new Error(message ?? `无法连接文件管家（${response.status}）`), { code, category, hint, retryable })
   }

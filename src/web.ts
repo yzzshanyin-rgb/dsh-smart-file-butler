@@ -17,6 +17,7 @@ export const webPath = '/smart-file-butler'
 
 interface Peer {
   readonly principal: { readonly kind: string }
+  readonly signal?: AbortSignal
 }
 
 interface WebServer {
@@ -25,15 +26,16 @@ interface WebServer {
   register(route: {
     kind: 'exact'
     path: string
-    handler(req: IncomingMessage, res: ServerResponse): void | Promise<void>
+    auth: 'required'
+    handler(req: IncomingMessage, res: ServerResponse, peer?: Peer): void | Promise<void>
   }): () => void
 }
 
-// The pinned host admits gateway calls itself, but custom WebServer routes
-// must call the Connection service explicitly.
+// DSH 0.2 uses a shared browser peer. DSH 0.3 supplies the admitted login
+// peer to the route and reserves connection.browserPeer for in-process calls.
 interface Connection {
   browserPeer?: Peer
-  admit(req: IncomingMessage): { peer: Peer } | { rejection: number }
+  admit(req: Pick<IncomingMessage, 'headers' | 'method' | 'url' | 'socket'>): { peer: Peer } | { rejection: number }
 }
 
 interface Session {
@@ -102,21 +104,32 @@ function equalSecret(actual: unknown, expected: string) {
   return bytes.length === secret.length && timingSafeEqual(bytes, secret)
 }
 
-// Match the pinned DSH Connection service's cookie audience. Only admit()
-// authenticates the user. The hash just isolates plugin state per login.
-function browserKey(req: IncomingMessage, server: WebServer) {
-  const origin = new URL(server.getOrigin())
-  const url = new URL(origin.protocol + '//' + req.headers.host)
+// Select exactly one UI credential. DSH verifies it and supplies its peer.
+// An API cookie (v2) can also be an owner but cannot approve file operations.
+function browserLogin(req: IncomingMessage, server: WebServer, hasRoutePeer: boolean) {
+  const url = new URL(new URL(server.getOrigin()).protocol + '//' + req.headers.host)
   const audience = url.protocol === 'https:' ? url.origin : url.host
-  const name = 'dsh-auth-' + createHash('sha256').update(audience).digest('base64url')
+  const webName = 'dsh-auth-' + createHash('sha256').update(audience).digest('base64url')
+  let cookie: string | undefined
   for (const part of req.headers.cookie?.split(';') ?? []) {
     const index = part.indexOf('=')
-    if (index < 0 || part.slice(0, index).trim() !== name) continue
+    if (index < 0) continue
+    const name = part.slice(0, index).trim()
+    const desktop = hasRoutePeer && name === 'dsh-desktop-session'
+    if (!desktop && name !== webName) continue
     const value = part.slice(index + 1).trim()
-    if (value) return createHash('sha256').update(value).digest('hex')
-    break
+    if (cookie || (desktop ? !/^[A-Za-z0-9_-]{43}$/u.test(value) : !value.startsWith('v1.'))) {
+      throw new ButlerError('SFB_FORBIDDEN', '仅支持单一的 DSH 页面登录。')
+    }
+    cookie = name + '=' + value
   }
-  throw new ButlerError('SFB_FORBIDDEN', '请先在本机浏览器登录 DSH。')
+  if (!cookie) throw new ButlerError('SFB_FORBIDDEN', '请先在本机登录 DSH。')
+  const { host, origin, 'sec-fetch-site': site, 'user-agent': agent } = req.headers
+  return {
+    key: createHash('sha256').update(cookie).digest('hex'),
+    request: { socket: req.socket, method: req.method, url: req.url,
+      headers: { host, origin, 'sec-fetch-site': site, 'user-agent': agent, cookie } },
+  }
 }
 
 function browserSource(req: IncomingMessage, server: WebServer) {
@@ -357,7 +370,15 @@ async function* reportJson(service: Butler, batch: Batch) {
 }
 
 export function registerWeb(ctx: Context, service: Butler | { path: string; error: ButlerError }) {
-  ctx.inject(['webServer', 'connection'], (scope) => {
+  ctx.inject(['webServer', 'connection'], (host) => {
+    // DSH 0.3 splits credential verification into a separate Cordis service.
+    // Calling admit() requires that service in the caller's injection scope.
+    if ('isTrustedRequest' in (host as Context & { connection: Connection }).connection) {
+      host.inject(['connection.authentication'], mount)
+    } else mount(host)
+  })
+
+  function mount(scope: Context) {
     const { webServer: server, connection } = scope as Context & { webServer: WebServer; connection: Connection }
     const sessions = new Map<string, Session>()
     const expire = (key: string) => {
@@ -384,28 +405,29 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const timer = setInterval(pruneSessions, 10_000).unref()
       return () => { clearInterval(timer); for (const key of sessions.keys()) expire(key) }
     })
-    const register = (path: string, handler: (req: IncomingMessage, res: ServerResponse, browser: string) => void | Promise<void>) =>
+    const register = (path: string, handler: (req: IncomingMessage, res: ServerResponse, browser: string,
+      peer: Peer, recheck: () => boolean) => void | Promise<void>) =>
       scope.effect(() => server.register({
-        kind: 'exact', path,
-        async handler(req, res) {
+        kind: 'exact', path, auth: 'required',
+        async handler(req, res, routePeer) {
           try {
             if (!browserSource(req, server)) throw new ButlerError('SFB_FORBIDDEN', '来源或地址无效。')
-            const browser = browserKey(req, server)
-            const admission = connection.admit(req)
+            const { key: browser, request } = browserLogin(req, server, !!routePeer)
             if (lastPeer !== connection.browserPeer) {
               for (const key of sessions.keys()) expire(key)
               lastPeer = connection.browserPeer
             }
-            if ('rejection' in admission) {
-              expire(browser)
-              throw new ButlerError('SFB_FORBIDDEN', '请先在本机浏览器登录 DSH。')
+            const peer = 'isTrustedRequest' in connection ? routePeer : connection.browserPeer
+            const recheck = () => {
+              const admission = connection.admit(request)
+              return peer?.principal.kind === 'owner' && !peer.signal?.aborted &&
+                !('rejection' in admission) && admission.peer === peer && lastPeer === connection.browserPeer
             }
-            const { peer } = admission
-            if (peer !== connection.browserPeer || peer.principal.kind !== 'owner' || !req.headers.cookie) {
+            if (!peer || !recheck()) {
               expire(browser)
               throw new ButlerError('SFB_FORBIDDEN', '此界面仅供本机 DSH 所有者访问。')
             }
-            await handler(req, res, browser)
+            await handler(req, res, browser, peer, recheck)
           } catch (error) {
             if (res.headersSent || res.destroyed) return
             const failure = stateFailure(error) ?? error
@@ -422,10 +444,19 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
           }
         },
       }))
-    if (typeof server.tapIndex === 'function') scope.effect(() => server.tapIndex!((html) => {
+    const style = `<link rel="stylesheet" href="${webPath}/entry.css">`
+    const link = `<a class="sfb-dsh-entry" href="${webPath}">智能文件管家</a>`
+    if ('isTrustedRequest' in connection) {
+      // Desktop receives the structured index rows, not the rendered HTML.
+      type Row = { kind: 'html'; placement: 'head' | 'body'; html: string }
+      const events = scope as Context & { on(name: 'webserver/index-inject', fn: (rows: Row[], peer: Peer) => void): void }
+      events.on('webserver/index-inject', (rows, peer) => {
+        if (peer?.principal.kind !== 'owner' || !loopback(new URL(server.getOrigin()).hostname)) return
+        rows.push({ kind: 'html', placement: 'head', html: style }, { kind: 'html', placement: 'body', html: link })
+      })
+    } else if (typeof server.tapIndex === 'function') scope.effect(() => server.tapIndex!((html) => {
       if (!loopback(new URL(server.getOrigin()).hostname)) return html
-      return html.replace('</head>', `<link rel="stylesheet" href="${webPath}/entry.css"></head>`)
-        .replace('</body>', `<a class="sfb-dsh-entry" href="${webPath}">智能文件管家</a></body>`)
+      return html.replace('</head>', style + '</head>').replace('</body>', link + '</body>')
     }))
     const html = readFileSync(new URL('index.html', uiDirectory), 'utf8')
     register(webPath, (req, res, browser) => {
@@ -445,7 +476,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
         send(res, 200, `${type}; charset=utf-8`, asset)
       })
     }
-    register(`${webPath}/api`, async (req, res, browser) => {
+    register(`${webPath}/api`, async (req, res, browser, peer, recheck) => {
       if (req.method !== 'POST') return send(res, 405, 'text/plain', '')
       const session = sessions.get(browser)
       if (!session || session.expiresAt <= Date.now() ||
@@ -461,21 +492,21 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       res.once('close', disconnect)
       try {
         const args = await body(req)
-        const admitted = connection.admit(req)
-        if (sessions.get(browser) !== session || session.expiresAt <= Date.now() || 'rejection' in admitted ||
-            admitted.peer !== lastPeer || admitted.peer !== connection.browserPeer || admitted.peer.principal.kind !== 'owner') {
+        if (sessions.get(browser) !== session || session.expiresAt <= Date.now() || !recheck()) {
           expire(browser)
           throw new ButlerError('SFB_FORBIDDEN', '会话已过期，请刷新后重新审阅。')
         }
+        const signals = [controller.signal, session.controller.signal]
+        if (peer.signal) signals.push(peer.signal)
         const data = service instanceof Butler ? await dispatch(service, args, session,
-          AbortSignal.any([controller.signal, session.controller.signal])) : dispatchDiagnostics(service, args)
-        if (session.controller.signal.aborted || session.expiresAt <= Date.now()) throw new ButlerError('SFB_FORBIDDEN', '会话已过期，请刷新后重新审阅。')
+          AbortSignal.any(signals)) : dispatchDiagnostics(service, args)
+        if (peer.signal?.aborted || session.controller.signal.aborted || session.expiresAt <= Date.now()) throw new ButlerError('SFB_FORBIDDEN', '会话已过期，请刷新后重新审阅。')
         if (!res.destroyed) json(res, 200, { data })
       } finally {
         res.off('close', disconnect)
       }
     })
-    if (service instanceof Butler) register(`${webPath}/report`, async (req, res, browser) => {
+    if (service instanceof Butler) register(`${webPath}/report`, async (req, res, browser, peer) => {
       if (req.method !== 'GET') return send(res, 405, 'text/plain', '')
       const session = sessions.get(browser)
       const grant = session?.report
@@ -489,9 +520,10 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const batch = service.operations.batch(grant.batchId)
       res.writeHead(200, { ...defaultHeaders, 'content-type': 'application/json; charset=utf-8',
         'content-disposition': `attachment; filename="smart-file-${batch.id}.json"` })
-      await pipeline(reportJson(service, batch), res, { signal: session.controller.signal })
+      const signal = peer.signal ? AbortSignal.any([peer.signal, session.controller.signal]) : session.controller.signal
+      await pipeline(reportJson(service, batch), res, { signal })
     })
-  })
+  }
 }
 
 function dispatchDiagnostics(service: { path: string; error: ButlerError }, args: Record<string, unknown>) {

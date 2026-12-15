@@ -4,12 +4,14 @@
 
 ## 安装
 
-npm 安装包面向 **Apple Silicon（macOS 14 或更新版本）**，要求 DSH **0.2.2-rc.5**。
+npm 安装包面向 **Apple Silicon（macOS 14 或更新版本）**，支持 DSH **0.3.0-rc.2** 和 **0.2.2-rc.5**。
 
 ```sh
-dsh plugin --profile web add dsh-smart-file-butler@1.0.0
+dsh plugin --profile web add dsh-smart-file-butler@1.0.1
 dsh web
 ```
+
+如果 DSH 0.3.0-rc.2 提示旧包不兼容，请在原配置中选择 **1.0.1**。市场尚未同步时，Web 用户可以执行上面的命令。Desktop 用户可在插件管理中按 npm 包名安装 `dsh-smart-file-butler@1.0.1`。无需为旧版添加兼容性例外。升级前请先核实未完成的批次，保留原状态目录。
 
 ### 本地源码构建
 
@@ -25,11 +27,11 @@ dsh web --patch ./cordis.dev.yml
 
 ```sh
 npm pack
-dsh plugin --profile web add ./dsh-smart-file-butler-1.0.0.tgz
+dsh plugin --profile web add ./dsh-smart-file-butler-1.0.1.tgz
 dsh web
 ```
 
-使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。Bundle 要求 DSH **0.2.2-rc.5**。npm 发布包只包含 macOS Apple Silicon 原生适配器。Linux 用户从源码加载只读版时，用 `npm ci --force` 安装锁定的开发依赖，再执行 `npm run build` 和上面的 Cordis overlay 命令。
+使用 DSH 启动时给出的本机登录链接。进入 DSH 后选择 **智能文件管家**，或在同一地址和端口打开 **`/smart-file-butler`**，例如 `http://127.0.0.1:3080/smart-file-butler`。npm 发布包只包含 macOS Apple Silicon 原生适配器。Linux 用户从源码加载只读版时，用 `npm ci --force` 安装锁定的开发依赖，再执行 `npm run build` 和上面的 Cordis overlay 命令。
 
 ## 整理与撤销
 
@@ -91,7 +93,7 @@ AI 分类与命名建议默认关闭。配置服务后，在目录设置选择 L
 
 | 环境 | 支持范围 |
 | --- | --- |
-| macOS Apple Silicon / DSH 0.2.2-rc.5 | 支持扫描及预览。写入和撤销取决于目录能力检查，受限宿主可能禁止启用系统写入沙箱。macOS 27.0.1 验证了两种状态。 |
+| macOS Apple Silicon / DSH 0.3.0-rc.2、0.2.2-rc.5 | 支持扫描及预览。写入和撤销取决于目录能力检查，受限宿主可能禁止启用系统写入沙箱。macOS 27.0.1 验证了两种状态。 |
 | Linux | 可从源码构建与加载只读版，依赖 `statx` 和 `/proc/self/fd`。当前 npm 分发包仅兼容 macOS arm64。 |
 | Windows | 当前缺少文件系统适配，仅验证构建及安全拒绝。 |
 
@@ -117,7 +119,8 @@ node test/roundtrip.mjs            # macOS 临时 APFS/HFS+ 镜像
 SFB_TEST_WRITES=1 npm test         # macOS，允许测试子进程启用系统沙箱
 node test/benchmark.mjs            # 10,000 文件扫描基准
 node test/cross-volume.mjs         # macOS，创建并卸载临时测试磁盘镜像
-node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.0.0.tgz"
+node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.0.1.tgz"
+node test/dsh-desktop-smoke.mjs "$PWD/dsh-smart-file-butler-1.0.1.tgz"  # 本机 Desktop 0.3.0-rc.2，临时配置
 ```
 
 需要完整浏览器验证时，额外设置 `SFB_TEST_BROWSER=1`。用 `SFB_PLAYWRIGHT` 指向可用的 Playwright 模块，用 `SFB_CHROME` 指向本机 Chrome 可执行文件。该测试在独立 DSH 配置和临时目录中验证登录保护、目录能力检测、备份、审批、移动及撤销。设置 `SFB_TEST_CORRUPT=1` 可验证数据库损坏后的只读诊断和备份恢复。两种模式都使用测试文件。

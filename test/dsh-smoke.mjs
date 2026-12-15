@@ -11,8 +11,13 @@ import { verifyBrowser } from './dsh-browser.mjs'
 import { resolvedPath } from './fixture.mjs'
 
 const dsh = process.argv[2] || 'dsh'
+const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 const version = spawnSync(dsh, ['--version'], { encoding: 'utf8' })
-assert.equal(version.stdout?.trim(), '0.2.2-rc.5', version.error?.message || version.stderr)
+assert.equal(version.status, 0, version.error?.message || version.stderr)
+const hostVersion = version.stdout.trim()
+const supported = ['0.2.2-rc.5', '0.3.0-rc.2']
+assert.deepEqual(manifest.engines.dsh.split(' || '), supported)
+assert.ok(supported.includes(hostVersion), '未验证的 DSH 版本 ' + hostVersion)
 const fixture = await mkdtemp(join(resolvedPath, '.sfb-test-host-'))
 const stateDir = join(fixture, 'state')
 const input = join(fixture, 'files')
@@ -45,7 +50,11 @@ try {
     const installed = spawnSync(dsh, ['plugin', '--profile', 'web', 'add', `file:${pack}`], {
       env, encoding: 'utf8', timeout: 120_000,
     })
-    assert.equal(installed.status, 0, installed.stderr || installed.stdout || installed.error?.message)
+    assert.equal(installed.status, 0, installed.error?.message || 'DSH 插件安装失败')
+    const installedManifest = JSON.parse(await readFile(
+      join(dshHome, 'profiles/web/node_modules', manifest.name, 'package.json'), 'utf8'))
+    assert.equal(installedManifest.version, manifest.version)
+    assert.equal(installedManifest.engines.dsh, manifest.engines.dsh)
   }
   const overlays = pack ? [] : ['--patch', join(resolvedPath, 'cordis.dev.yml')]
   const probe = diagnostics ? [] : ['--patch', patch]

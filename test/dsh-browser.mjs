@@ -157,7 +157,8 @@ export async function verifyBrowser(port, serverLog, input, diagnostics = false)
       const { action } = route.request().postDataJSON()
       if (expired && action === 'roots') {
         checks++
-        return route.fulfill({ status: 403, json: { error: { code: 'SFB_FORBIDDEN', message: '会话已失效' } } })
+        // DSH 0.3 may deny a request before the plugin can send JSON.
+        return route.fulfill({ status: 401, contentType: 'text/plain', body: 'unauthorized' })
       }
       if (action !== 'batch') return route.continue()
       const json = { data: { ...exportResult } }
