@@ -63,6 +63,8 @@ test('本地提取 PDF、DOCX、TXT、Markdown 中可识别的标题', () => {
   assert.equal(readMetadata('docx', reader(zip('docProps/core.xml', '<dc:title>项目合同 &amp; 记录</dc:title>'))).title, '项目合同 & 记录')
   assert.equal(readMetadata('txt', reader(Buffer.from('\n年度报告\n后续正文'))).title, '年度报告')
   assert.equal(readMetadata('md', reader(Buffer.from('# 标题\n文件正文'))).title, '标题')
+  assert.equal(readMetadata('docx', reader(zip('docProps/core.xml',
+    '<dc:title>&AMP; &#X4E2D; &#x4E2D;</dc:title>'))).title, '&AMP; &#X4E2D; 中')
   assert.deepEqual(readMetadata('docx', reader(Buffer.from('bad zip'))), {})
 })
 
@@ -243,7 +245,12 @@ test('UTF-16BE 字面标题、较晚出现的图片块和破损边界', () => {
     }
     const header = png ? Buffer.from('89504e470d0a1a0a', 'hex') : Buffer.from('RIFF0000WEBP')
     const sample = Buffer.concat([header, chunk('data', Buffer.alloc(200000)), chunk(png ? 'eXIf' : 'EXIF', exif)])
-    if (!png) sample.writeUInt32LE(sample.length - 8, 4)
+    if (!png) {
+      sample.writeUInt32LE(sample.length - 8, 4)
+      const odd = Buffer.concat([header, chunk('EXIF', Buffer.concat([exif, Buffer.alloc(1)]))]).subarray(0, -1)
+      odd.writeUInt32LE(odd.length - 8, 4)
+      assert.equal(readMetadata('webp', reader(odd)).captureDate, '2024-02-29')
+    }
     const format = png ? 'png' : 'webp'
     assert.equal(readMetadata(format, reader(sample)).captureDate, '2024-02-29')
     assert.equal(readMetadata(format, reader(sample.subarray(0, -5))).captureDate, undefined)
@@ -304,4 +311,16 @@ test('L0 到 L3 与 DSH 共享和 Web 服务独立，取消、超时、文件变
   await assert.rejects(service.aiSuggestion(id, file.id, 3, undefined, 'owner', changed.token), { code: 'SFB_AI_PREVIEW_STALE' })
   assert.equal(request.mock.callCount(), 0)
   assert.doesNotMatch(JSON.stringify(logs), /MARKER_|PRIVATE_DIRECTORY|test-only/u)
+})
+
+test('修改时间不可表示及截断后空标题返回明确错误', async () => {
+  const { rename, directoryFor } = await import('../dist/classification.js')
+  for (const modifiedAt of [8.65e15, Date.UTC(-1, 11, 31), Date.UTC(10000, 0, 1)]) {
+    const file = { name: 'a.txt', modifiedAt }
+    assert.throws(() => directoryFor('{date}', file, '文档'), { code: 'SFB_MODIFIED_DATE_UNAVAILABLE' })
+    assert.throws(() => rename(file, '{year}', '文档', 1), { code: 'SFB_MODIFIED_DATE_UNAVAILABLE' })
+    assert.equal(directoryFor('{category}', file, '文档'), '文档')
+  }
+  const file = { name: 'a.txt', title: '...' + '汉'.repeat(100), modifiedAt: 0 }
+  assert.throws(() => rename(file, '{title}', '文档', 1, 'modified', '', 8), { code: 'SFB_INVALID_TARGET' })
 })

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { pipeline } from 'node:stream/promises'
@@ -95,15 +95,40 @@ function loopback(host: string) {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === '::ffff:127.0.0.1'
 }
 
+function equalSecret(actual: unknown, expected: string) {
+  if (typeof actual !== 'string') return false
+  const bytes = Buffer.from(actual)
+  const secret = Buffer.from(expected)
+  return bytes.length === secret.length && timingSafeEqual(bytes, secret)
+}
+
+// Match the pinned DSH Connection service's cookie audience. Only admit()
+// authenticates the user. The hash just isolates plugin state per login.
+function browserKey(req: IncomingMessage, server: WebServer) {
+  const origin = new URL(server.getOrigin())
+  const url = new URL(origin.protocol + '//' + req.headers.host)
+  const audience = url.protocol === 'https:' ? url.origin : url.host
+  const name = 'dsh-auth-' + createHash('sha256').update(audience).digest('base64url')
+  for (const part of req.headers.cookie?.split(';') ?? []) {
+    const index = part.indexOf('=')
+    if (index < 0 || part.slice(0, index).trim() !== name) continue
+    const value = part.slice(index + 1).trim()
+    if (value) return createHash('sha256').update(value).digest('hex')
+    break
+  }
+  throw new ButlerError('SFB_FORBIDDEN', '请先在本机浏览器登录 DSH。')
+}
+
 function browserSource(req: IncomingMessage, server: WebServer) {
   const host = req.headers.host
   if (!host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/u.test(host)) return false
-  try { return loopback(new URL(server.getOrigin()).hostname) &&
-    typeof req.socket.remoteAddress === 'string' && loopback(req.socket.remoteAddress) &&
-    typeof req.headers.host === 'string' &&
-    loopback(new URL(`http://${req.headers.host}`).hostname) &&
-    !req.headers.forwarded && !req.headers['x-forwarded-for'] && !req.headers['x-forwarded-host'] &&
-    req.headers['sec-fetch-site'] !== 'cross-site'
+  try {
+    const origin = new URL(server.getOrigin())
+    const source = new URL(origin.protocol + '//' + host)
+    return loopback(origin.hostname) && loopback(source.hostname) && source.port === origin.port &&
+      typeof req.socket.remoteAddress === 'string' && loopback(req.socket.remoteAddress) &&
+      !req.headers.forwarded && !req.headers['x-forwarded-for'] && !req.headers['x-forwarded-host'] &&
+      req.headers['sec-fetch-site'] !== 'cross-site'
   } catch { return false }
 }
 
@@ -309,7 +334,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     }
     case 'database': return butler.database()
     case 'database-backup': return butler.backup()
-    case 'database-verify': return checkBackup(butler.config.stateDir, string(args.name, 120))
+    case 'database-verify': return butler.verifyBackup(string(args.name, 120))
     case 'cleanup': return { deleted: butler.operations.cleanup() }
     case 'rules': return butler.ruleSettings()
     case 'rules-save': {
@@ -365,7 +390,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
         async handler(req, res) {
           try {
             if (!browserSource(req, server)) throw new ButlerError('SFB_FORBIDDEN', '来源或地址无效。')
-            const browser = createHash('sha256').update(req.headers.cookie ?? '').digest('hex')
+            const browser = browserKey(req, server)
             const admission = connection.admit(req)
             if (lastPeer !== connection.browserPeer) {
               for (const key of sessions.keys()) expire(key)
@@ -424,7 +449,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       if (req.method !== 'POST') return send(res, 405, 'text/plain', '')
       const session = sessions.get(browser)
       if (!session || session.expiresAt <= Date.now() ||
-          req.headers['x-sfb-nonce'] !== session.nonce || !browserPost(req, server)) {
+          !equalSecret(req.headers['x-sfb-nonce'], session.nonce) || !browserPost(req, server)) {
         if (session && session.expiresAt <= Date.now()) expire(browser)
         throw new ButlerError('SFB_FORBIDDEN', '浏览器会话已变化，请刷新页面并重新审阅。')
       }
@@ -456,7 +481,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const grant = session?.report
       const ticket = new URL(req.url ?? '', server.getOrigin()).searchParams.get('ticket')
       if (!session || session.expiresAt <= Date.now() || !grant || grant.expiresAt <= Date.now() ||
-          req.headers['sec-fetch-site'] !== 'same-origin' || ticket !== grant.ticket) {
+          req.headers['sec-fetch-site'] !== 'same-origin' || !equalSecret(ticket, grant.ticket)) {
         throw new ButlerError('SFB_FORBIDDEN', '报告链接已失效，请重新导出。')
       }
       delete session.report

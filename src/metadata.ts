@@ -16,7 +16,7 @@ const tidy = (value: string | undefined, length = 180) =>
   value?.replace(/[\p{Cc}\s]+/gu, ' ').trim().slice(0, length) || undefined
 
 function decodeXml(text: string) {
-  return text.replace(/&(?:amp|lt|gt|quot|apos|#\d{1,7}|#x[a-f\d]{1,6});/giu, (entity) => {
+  return text.replace(/&(?:amp|lt|gt|quot|apos|#\d{1,7}|#x[a-fA-F\d]{1,6});/gu, (entity) => {
     const known: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" }
     if (known[entity]) return known[entity]
     const hexadecimal = entity.startsWith('&#x')
@@ -145,7 +145,8 @@ function chunkDate(reader: Reader, png: boolean) {
     const length = png ? chunk.readUInt32BE() : chunk.readUInt32LE(4)
     const name = png ? chunk.toString('latin1', 4) : chunk.toString('latin1', 0, 4)
     const next = at + 8 + length + (png ? 4 : length % 2)
-    if (next > end || name === 'IEND') return
+    // Some encoders omit only the final WebP alignment byte.
+    if (at + 8 + length + (png ? 4 : 0) > end || name === 'IEND') return
     if (name === (png ? 'eXIf' : 'EXIF')) {
       if (length > LIMIT) return
       const data = reader.read(at + 8, length)

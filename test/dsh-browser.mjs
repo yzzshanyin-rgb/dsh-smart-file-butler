@@ -62,6 +62,7 @@ export async function verifyBrowser(port, serverLog, input, diagnostics = false)
     })
     assert.equal(badNonce, 403)
     const pageNonce = await page.locator('meta[name=sfb-nonce]').getAttribute('content')
+    await page.context().addCookies([{ name: 'other_dev_service', value: 'changed', url: origin }])
     const crossSite = await page.request.post(`${origin}/smart-file-butler/api`, {
       data: { action: 'approve' },
       headers: { Origin: 'https://wrong-origin.test', 'Sec-Fetch-Site': 'cross-site', 'X-SFB-Nonce': pageNonce },
@@ -84,6 +85,16 @@ export async function verifyBrowser(port, serverLog, input, diagnostics = false)
     }
     await page.getByText('此目录通过安全执行检测。').waitFor()
     await navigation.getByRole('button', { name: '扫描与分类' }).click()
+    await page.getByLabel('修改日期自').fill('2026-12-31')
+    await page.getByLabel('修改日期至').fill('2026-01-01')
+    await page.getByRole('button', { name: '查找', exact: true }).click()
+    await page.getByText('SFB_INVALID_ARGUMENT').waitFor()
+    await page.getByRole('button', { name: '关闭提示' }).click()
+    assert.ok(await page.getByRole('button', { name: '清除筛选' }).isEnabled())
+    await navigation.getByRole('button', { name: '概览' }).click()
+    await page.getByRole('heading', { name: '概览' }).waitFor()
+    await navigation.getByRole('button', { name: '扫描与分类' }).click()
+    assert.equal(await page.getByLabel('修改日期自').inputValue(), '')
     await page.getByPlaceholder('文件名关键字').fill('a.txt')
     await page.getByText('请先应用筛选').waitFor()
     assert.equal(await page.getByRole('button', { name: /预览本次扫描/ }).isDisabled(), true)
@@ -140,6 +151,30 @@ export async function verifyBrowser(port, serverLog, input, diagnostics = false)
     assert.equal(await readFile(join(input, 'a.txt'), 'utf8'), 'test only')
     assert.equal(await readFile(join(input, 'b.txt'), 'utf8'), 'test only')
     await assert.rejects(readFile(join(input, '整理/a.txt')), { code: 'ENOENT' })
+
+    let expired = false, checks = 0
+    await page.route('**/smart-file-butler/api', async (route) => {
+      const { action } = route.request().postDataJSON()
+      if (expired && action === 'roots') {
+        checks++
+        return route.fulfill({ status: 403, json: { error: { code: 'SFB_FORBIDDEN', message: '会话已失效' } } })
+      }
+      if (action !== 'batch') return route.continue()
+      const json = { data: { ...exportResult } }
+      for (const key of ['selectedCount', 'unselectedCount', 'blockedCount']) delete json.data[key]
+      return route.fulfill({ json })
+    })
+    await navigation.getByRole('button', { name: '操作历史' }).click()
+    await page.getByRole('button', { name: '查看明细' }).first().click()
+    const skipped = page.locator('.metric').filter({ hasText: '已选但未执行' }).locator('strong')
+    assert.equal(await skipped.textContent(), '—')
+    expired = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await page.getByText('SFB_FORBIDDEN').waitFor()
+    await page.getByRole('button', { name: '关闭提示' }).click()
+    await page.waitForTimeout(5500)
+    assert.equal(checks, 1)
+    assert.ok(await page.locator('#problem').isHidden())
     return true
   } finally {
     await browser.close()

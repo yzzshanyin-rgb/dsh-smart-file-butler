@@ -142,7 +142,7 @@ export class Guard {
           (!includeHidden && part.startsWith('.'))
       }) ||
       root.exclude.some((pattern) => {
-        const glob = normalize(pattern).replace(/(?:\/\*\*)+$/u, '')
+        const glob = normalize(pattern).replace(/(?:\/\*\*|\/)+$/u, '')
         return components.some((_, index) => matchesGlob(normalize(components.slice(0, index + 1).join('/')), glob))
       })
   }
@@ -345,25 +345,32 @@ export class Guard {
 
   // An empty slot means this directory must be created by this batch.
   parentIds(root: Root, path: string, missingAllowed: boolean) {
+    return this.#directoryIds(root, parts(path).slice(0, -1), missingAllowed)
+  }
+
+  #directoryIds(root: Root, names: string[], missingAllowed: boolean) {
+    const ids = names.map(() => '')
+    if (!names.length) return ids
     let parent = ''
-    let absent = false
-    return parts(path).slice(0, -1).map((name) => {
-      parent = join(parent, name)
-      if (absent) return ''
-      try {
-        const fd = this.open(root, parent, true)
-        try {
-          if (canMove() && root.allowWrite && !this.#native.writableParent(fd)) {
-            throw new ButlerError('SFB_PERMISSION_DENIED', '无法在该父目录安全整理并撤销，请检查写入权限。')
-          }
-          return identity(fstatSync(fd, { bigint: true }))
-        } finally { closeSync(fd) }
-      } catch (error) {
-        if (!missingAllowed || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        absent = true
-        return ''
+    let fd: number | undefined
+    try {
+      for (const [index, name] of names.entries()) {
+        parent = join(parent, name)
+        let next: number
+        try { next = this.open(root, parent, true) } catch (error) {
+          if (missingAllowed && (error as NodeJS.ErrnoException).code === 'ENOENT') break
+          throw error
+        }
+        if (fd !== undefined) closeSync(fd)
+        fd = next
+        ids[index] = identity(fstatSync(fd, { bigint: true }))
       }
-    })
+      // Only the deepest existing parent will receive a rename or mkdir.
+      if (fd !== undefined && canMove() && root.allowWrite && !this.#native.writableParent(fd)) {
+        throw new ButlerError('SFB_PERMISSION_DENIED', '无法在该父目录安全整理并撤销，请检查写入权限。')
+      }
+      return ids
+    } finally { if (fd !== undefined) closeSync(fd) }
   }
 
   preflight(root: Root, source: string, target: string) {
@@ -438,6 +445,17 @@ export class Guard {
           }
         } else {
           const failure = helperFailure.get(status ?? -1)
+          if (failure && failure[0] !== 'SFB_NEEDS_RECOVERY' && output.trim() && expected.includes('')) {
+            const prefix = output.trim().split(',')
+            if (prefix.length <= directories.length && prefix.every((id, i) => !expected[i] || id === expected[i])) {
+              try {
+                const parents = this.#directoryIds(root, parts(target).slice(0, prefix.length), false)
+                if (parents.join(',') === output.trim()) {
+                  parents.forEach((id, i) => { if (!expected[i]) created.set(directories[i]!, id) })
+                }
+              } catch { /* Never adopt a directory whose identity cannot be confirmed. */ }
+            }
+          }
           if (failure) throw new ButlerError(...failure)
         }
         throw new ButlerError('SFB_NEEDS_RECOVERY', '无法核实移动结果，请查阅操作记录。')

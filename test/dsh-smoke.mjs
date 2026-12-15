@@ -58,12 +58,15 @@ try {
   exit = once(host, 'exit')
   const redact = (value) => value.replace(/([?&](?:token|code)=)[^&\s]+/giu, '$1[redacted]')
   let result
-  if (diagnostics) {
-    const ready = /[?&]token=/u
+  // The tool probe may finish before DSH has printed its browser login URL.
+  if (diagnostics || process.env.SFB_TEST_BROWSER) {
+    const ready = /[?&]token=[^&\s]+/u
     for (let attempt = 0; attempt < 150 && host.exitCode === null && !ready.test(log); attempt++) {
       await setTimeout(100)
     }
-    assert.ok(ready.test(log), redact(log))
+    assert.ok(ready.test(log), '等待 DSH 登录链接超时')
+  }
+  if (diagnostics) {
     result = { ok: log.includes('SFB_STATE_CORRUPT') }
   } else {
     result = await waitForReport(host, report)

@@ -75,6 +75,7 @@ export interface Scan {
   skipped: number
   failed: number
   warnings: Array<{ path: string; code: string }>
+  warningOverflow?: { visibility: string; visible: number }
   limited: boolean
 }
 

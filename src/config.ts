@@ -23,7 +23,10 @@ export const Config: Schema<Settings> = Schema.object({
 })
 
 export function settings(input: Partial<Settings> = {}): Settings {
-  const config = Config(input as Settings)
+  let config: Settings
+  try { config = Config(input as Settings) } catch {
+    throw new ButlerError('SFB_INVALID_CONFIG', '配置项的类型或取值范围无效。')
+  }
   config.stateDir ||= defaultStateDir()
   if (!isAbsolute(config.stateDir)) {
     throw new ButlerError('SFB_INVALID_CONFIG', '状态目录须使用绝对路径。')

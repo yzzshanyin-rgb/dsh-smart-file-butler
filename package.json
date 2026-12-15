@@ -1,6 +1,6 @@
 {
   "name": "dsh-smart-file-butler",
-  "version": "1.0.0-rc.2",
+  "version": "1.0.0",
   "description": "DeepSeek Harness 智能本地文件管家，支持扫描、查重、整理预览和确认后执行。",
   "type": "module",
   "main": "./dist/index.js",
@@ -10,8 +10,6 @@
   },
   "files": [
     "dist",
-    "native",
-    "scripts/build-native.mjs",
     "cordis.patch.yml",
     "CHANGELOG.md",
     "docs"
@@ -26,7 +24,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-native.mjs",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-native.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
     "prepack": "npm run build"

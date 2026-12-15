@@ -23,7 +23,7 @@ extensions('表格', 'application/vnd.openxmlformats-officedocument.spreadsheetm
 extensions('表格', 'text/csv', 'csv tsv')
 extensions('演示文稿', 'application/vnd.ms-powerpoint', 'ppt')
 extensions('演示文稿', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'pptx')
-extensions('演示文稿', 'application/x-iwork-keynote-sffkey', 'keynote key')
+extensions('演示文稿', 'application/x-iwork-keynote-sffkey', 'keynote')
 extensions('图片', 'image/jpeg', 'jpg jpeg')
 extensions('图片', 'image/png', 'png')
 extensions('图片', 'image/gif', 'gif')
@@ -62,7 +62,7 @@ const signatures: Array<[Buffer, Format]> = [
   [Buffer.from('fLaC'), ['音频', 'audio/flac']],
 ]
 const zipSignatures = ['504b0304', '504b0506', '504b0708']
-const zipContainers = new Set(['docx', 'xlsx', 'pptx', 'key', 'keynote', 'epub'])
+const zipContainers = new Set(['docx', 'xlsx', 'pptx', 'keynote', 'epub'])
 
 export function classify(name: string, header: Buffer): Classification {
   const extension = extname(name).slice(1).toLowerCase()
@@ -170,12 +170,15 @@ export function validateTemplate(template: string) {
 function dateValue(file: FileRecord, source: 'modified' | 'capture' | 'document') {
   if (source === 'capture') return file.captureDate
   if (source === 'document') return file.documentDate
-  return new Date(file.modifiedAt).toISOString().slice(0, 10)
+  const parsed = new Date(file.modifiedAt)
+  const iso = Number.isFinite(parsed.getTime()) ? parsed.toISOString() : ''
+  return /^\d{4}-\d{2}-\d{2}T/u.test(iso) ? iso.slice(0, 10) : undefined
 }
 
 function checkDate(template: string, date: string | undefined, source: 'modified' | 'capture' | 'document') {
   if (/\{(?:date|year|month)\}/u.test(template) &&
       (!date || (date.length < 10 && /\{(?:date|month)\}/u.test(template)))) {
+    if (source === 'modified') throw new ButlerError('SFB_MODIFIED_DATE_UNAVAILABLE', '修改日期无效或超出四位年份范围。')
     throw new ButlerError(source === 'capture' ? 'SFB_CAPTURE_DATE_UNAVAILABLE' : 'SFB_DOCUMENT_DATE_UNAVAILABLE',
       source === 'capture' ? '未找到拍摄日期，已保留原位置。' : '文档没有可确定的日期，已保留原位置。')
   }
@@ -225,19 +228,21 @@ export function rename(file: FileRecord, template: string, category: Category, i
   const render = () => {
     let name = template.replace(/\{([a-z]+)\}/gu, (_, key: string) => variables[key] ?? '')
     name = name.normalize('NFC').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/gu, '_').replace(/[. ]+$/u, '')
-    if (!name) throw new ButlerError('SFB_INVALID_TEMPLATE', '重命名结果为空。')
+    if (!name) return ''
     if (!template.includes('{ext}') && extension && !name.toLowerCase().endsWith(extension.toLowerCase())) name += extension
     const ext = extname(name)
     return name.slice(0, name.length - ext.length) + suffix + ext
   }
   let result = render()
-  const fits = () => Buffer.byteLength(result.normalize('NFD')) <= budget
+  if (!result) throw new ButlerError('SFB_INVALID_TEMPLATE', '重命名结果为空。')
+  const fits = () => result.length > 0 && Buffer.byteLength(result.normalize('NFD')) <= budget
   if (!fits() && template.includes('{title}')) {
     const segments = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(variables.title!)]
     while (!fits() && segments.length > 1) {
       segments.pop()
       variables.title = segments.map(({ segment }) => segment).join('')
       result = render()
+      if (!result) break
     }
   }
   if (!fits()) throw new ButlerError('SFB_INVALID_TARGET', '名称超过安全字节上限，请缩短固定文本。')

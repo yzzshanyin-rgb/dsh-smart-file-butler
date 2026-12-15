@@ -1,13 +1,13 @@
 # dsh-smart-file-butler
 
-面向 DeepSeek Harness 的智能本地文件管家。本分支基于 **1.0.0-rc.2** 继续开发，下面的新增功能尚未发布至 npm 和插件市场。支持目录授权、扫描、分类、查重、搜索和整理预览。在支持写入沙箱的本地卷上，可经人工确认批量移动、重命名及撤销。
+面向 DeepSeek Harness 的智能本地文件管家。支持目录授权、扫描、分类、查重、搜索和整理预览。在支持写入沙箱的本地卷上，可经人工确认批量移动、重命名及撤销。
 
 ## 安装
 
-npm 候选版安装包面向 **Apple Silicon（macOS 14 或更新版本）**，要求 DSH **0.2.2-rc.5**。
+npm 安装包面向 **Apple Silicon（macOS 14 或更新版本）**，要求 DSH **0.2.2-rc.5**。
 
 ```sh
-dsh plugin --profile web add dsh-smart-file-butler@1.0.0-rc.2
+dsh plugin --profile web add dsh-smart-file-butler@1.0.0
 dsh web
 ```
 
@@ -25,7 +25,7 @@ dsh web --patch ./cordis.dev.yml
 
 ```sh
 npm pack
-dsh plugin --profile web add ./dsh-smart-file-butler-1.0.0-rc.2.tgz
+dsh plugin --profile web add ./dsh-smart-file-butler-1.0.0.tgz
 dsh web
 ```
 
@@ -68,6 +68,8 @@ node dist/cli.js revoke <目录ID>
 
 支持 `{name}`、`{ext}`、`{date}`、`{year}`、`{month}`、`{category}`、`{seq}` 和 `{title}`。日期可取修改时间（UTC）、照片拍摄日期或文档标题中可确定的日期。目标目录也支持使用 `{category}`、`{year}`、`{month}` 和 `{date}`。对缺少拍摄元数据的文件，拍摄日期模式会跳过。支持读取 JPG、PNG、WebP 和 TIFF 的可用 EXIF。TXT、Markdown、DOCX 以及带可识别标题字段的 PDF 支持本地提取标题。
 
+排除目录可以写成 `缓存/` 或 `缓存/**`，扫描会跳过整个目录。为保护私钥，所有 `.key` 文件均默认排除，包括使用这个扩展名的 Keynote 文稿。
+
 自定义规则可按扩展名、文件名、关键词、目录、大小、修改时间、MIME 和类别匹配，动作包括移动、改名、指定类别和保留原位。优先级相同而动作不同的规则会产生冲突提示。首次可通过 `node dist/cli.js rules ./rules.json` 导入。修改已有规则前，先用 `node dist/cli.js rules` 获取 `rulesRevision`，核对差异后使用 `node dist/cli.js rules ./rules.json --expected-revision <版本>`。目录和全局规则均有并发版本保护。调整写入、共享或 AI 级别后可继续浏览原扫描。调整深度或排除项需要重新扫描。
 
 ```json
@@ -93,11 +95,13 @@ AI 分类与命名建议默认关闭。配置服务后，在目录设置选择 L
 | Linux | 可从源码构建与加载只读版，依赖 `statx` 和 `/proc/self/fd`。当前 npm 分发包仅兼容 macOS arm64。 |
 | Windows | 当前缺少文件系统适配，仅验证构建及安全拒绝。 |
 
-写入目前支持本地、大小写不敏感且具备所需内核能力的 APFS/HFS+ 卷。可在 **目录与规则** 查看当前目录的读、预览和写入能力。跨卷、其他文件系统或无法启动系统写入沙箱时，会拒绝执行。批次逐项执行并持久化结果，待核实路径会暂停后续整理。撤销后本插件创建的空分类目录可能仍保留。多硬链接文件仅支持读取和查重，预览会明确标记。写入前会核对父目录身份、名称、原名恢复及规范化字节预算。
+写入目前支持本地、大小写不敏感且具备所需内核能力的 APFS/HFS+ 卷。可在 **目录与规则** 查看当前目录的读、预览和写入能力。跨卷、其他文件系统或无法启动系统写入沙箱时，会拒绝执行。批次逐项执行并持久化结果，待核实路径会暂停后续整理。发生目标冲突或撤销后，本插件创建的空分类目录可能仍保留。多硬链接文件仅支持读取和查重，预览会明确标记。写入前会核对父目录身份、名称、原名恢复及规范化字节预算。
 
 ### 升级与本地数据
 
 首次使用新版前先停止整理，核实中断批次并退出旧宿主。使用同一状态目录执行 `node dist/cli.js roots` 可在启动网页前完成升级。升级到 SQLite schema 4 时会备份非空旧库，并在单事务中回填索引和处理关系。大库请预留维护时间和磁盘空间。升级后有新操作时请保留数据库及日志，先核对磁盘，避免用旧备份覆盖新记录。
+
+中断后可从 **异常恢复** 重新预览确认未执行的项目。重试沿用原批次目标，不重新套用新规则。请核对目标后重新审批。已消费的审批在当前会话中只能查询原批次。
 
 在 **目录与规则 → 扫描索引容量** 可查看索引日期、数量和估算占用。清理需要确认，使用中的索引会保留。文件、操作证据和隐私标记不会随索引清理删除。
 
@@ -113,7 +117,7 @@ node test/roundtrip.mjs            # macOS 临时 APFS/HFS+ 镜像
 SFB_TEST_WRITES=1 npm test         # macOS，允许测试子进程启用系统沙箱
 node test/benchmark.mjs            # 10,000 文件扫描基准
 node test/cross-volume.mjs         # macOS，创建并卸载临时测试磁盘镜像
-node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.0.0-rc.2.tgz"
+node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.0.0.tgz"
 ```
 
 需要完整浏览器验证时，额外设置 `SFB_TEST_BROWSER=1`。用 `SFB_PLAYWRIGHT` 指向可用的 Playwright 模块，用 `SFB_CHROME` 指向本机 Chrome 可执行文件。该测试在独立 DSH 配置和临时目录中验证登录保护、目录能力检测、备份、审批、移动及撤销。设置 `SFB_TEST_CORRUPT=1` 可验证数据库损坏后的只读诊断和备份恢复。两种模式都使用测试文件。

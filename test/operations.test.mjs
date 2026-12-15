@@ -73,7 +73,8 @@ test('已启动的批次跨过审批和预览期限仍完成，新增预览不�
   const { butler, root, rootPath, config } = await fixture(t)
   await Promise.all(['a.txt', 'b.txt'].map((name) => writeFile(join(rootPath, name), name)))
   const plan = await planned(butler, root)
-  const batch = submit(butler, plan)
+  const { token } = butler.operations.approve(plan.id, plan.digest, subject)
+  const batch = butler.operations.start(plan.id, plan.digest, token, subject)
   const clock = t.mock.method(Date, 'now', () => plan.expiresAt + 1000)
   try {
     const store = new Store(config.stateDir, new Guard(config.stateDir))
@@ -85,6 +86,17 @@ test('已启动的批次跨过审批和预览期限仍完成，新增预览不�
     }
     assert.throws(() => butler.plan(plan.id), { code: 'SFB_PLAN_EXPIRED' })
     const finished = await butler.operations.wait(batch.id)
+    await writeFile(join(rootPath, 'new.txt'), 'new')
+    const other = await planned(butler, root)
+    butler.operations.approve(other.id, other.digest, subject)
+    const receipt = () => butler.operations.receipt(plan.id, plan.digest, token, subject)
+    assert.equal(receipt().id, batch.id)
+    butler.updateRoot(root.id, { expectedRevision: root.revision, allowWrite: false })
+    assert.equal(receipt().id, batch.id)
+    assert.throws(() => butler.operations.receipt(plan.id, 'wrong', token, subject), { code: 'SFB_PLAN_MISMATCH' })
+    assert.throws(() => butler.operations.receipt(plan.id, plan.digest, token, 'other'), { code: 'SFB_APPROVAL_REQUIRED' })
+    butler.revoke(root.id)
+    assert.throws(receipt, { code: 'SFB_APPROVAL_REQUIRED' })
     assert.equal(finished.successCount, 2)
     assert.equal(finished.status, 'completed')
   } finally {
@@ -409,8 +421,9 @@ test('目录排除在递归前按卷规范化，近似前缀仍可读', async (t
   const { butler, rootPath, root } = await fixture(t)
   butler.revoke(root.id)
   const dir = root.caseSensitive ? 'Café' : 'CAFÉ'
-  const grant = butler.authorize(rootPath, 6, ['Cafe\u0301/**'])
-  for (const path of [dir, dir + '2']) {
+  assert.throws(() => butler.authorize(rootPath, 6, ['/**']), { code: 'SFB_INVALID_CONFIG' })
+  const grant = butler.authorize(rootPath, 6, ['Cafe\u0301/**', '缓存/'])
+  for (const path of [dir, dir + '2', '缓存']) {
     await mkdir(join(rootPath, path))
     await writeFile(join(rootPath, path, 'a.txt'), 'data')
   }
@@ -494,7 +507,10 @@ test('人工结案绑定观察版本和当前主体，保留原证据且不写�
   await writeFile(source, 'new evidence')
   assert.throws(() => service.operations.closeManual(id, 'owner', old.token), { code: 'SFB_RECOVERY_STALE' })
   const next = observe()
+  const running = service.startScan(root.id)
   assert.equal(service.operations.closeManual(id, 'owner', next.token).state, 'resolved_manual')
+  assert.equal(service.capacity(root.id).find((r) => r.id === running.id).status, 'cancelled')
+  assert.deepEqual(service.cleanIndex(root.id, running.id, null), { deleted: true })
   assert.equal(service.recovery(0, 10).length, 0)
   assert.equal(service.operations.reconcile(batch.id).successCount, 0)
   assert.equal(service.batch(batch.id).entries[0].state, 'needs_recovery')
@@ -518,6 +534,7 @@ test('重试预览按原项互斥，部分启动只结清成功项，重启不�
   const first = new Butler(config)
   const second = new Butler(config)
   t.after(async () => { await first.close(); await second.close() })
+  first.setRules([{ id: '1', name: '图片', when: { extensions: ['png'] }, action: { skip: true } }])
   const retry = first.operations.retryPreview(id)
   assert.equal(second.operations.retryPreview(id).id, retry.id)
   const selected = first.operations.edit(retry.id, retry.digest, [{ id: retry.operations[1].id, selected: false }])
@@ -537,4 +554,63 @@ test('重试预览按原项互斥，部分启动只结清成功项，重启不�
   t.after(() => final.close())
   assert.equal(final.recovery(0, 25).length, 0)
   assert.equal(final.recovery(0, 25, true)[0].items, 2)
+})
+
+test('中断前已失败和冲突跳过的条目不进入恢复统计', async (t) => {
+  const { butler, root, rootPath, config } = await fixture(t)
+  for (const file of ['a.txt', 'b.txt', 'c.txt']) await writeFile(join(rootPath, file), file)
+  const plan = await planned(butler, root)
+  const store = new Store(config.stateDir, new Guard(config.stateDir))
+  const id = randomUUID()
+  try {
+    store.transaction(() => store.beginBatch({
+      id, planId: plan.id, planDigest: plan.digest, rootId: root.id, rootPath, scanId: plan.scanId,
+      ruleVersion: plan.ruleVersion, startedAt: Date.now(), kind: 'organize', status: 'running', operationCount: 3,
+    }, [
+      { operation: plan.operations[0], state: 'failed', code: 'SFB_PERMISSION_DENIED' },
+      { operation: plan.operations[1], state: 'skipped', code: 'SFB_TARGET_EXISTS' },
+      { operation: plan.operations[2], state: 'pending' },
+    ]))
+  } finally { store.close() }
+  await butler.close()
+  const restarted = new Butler(config)
+  t.after(() => restarted.close())
+  assert.equal(restarted.recovery(0, 25)[0].items, 1)
+  assert.deepEqual(restarted.recovery(0, 25, true), [])
+})
+
+test('索引清理识别超时与取消，查重共享锁数量有界', async (t) => {
+  const { config, root, butler } = await fixture(t)
+  const store = new Store(config.stateDir, new Guard(config.stateDir))
+  t.after(() => store.close())
+  for (const cancelled of [false, true]) {
+    const id = randomUUID()
+    store.addScan({ id, rootId: root.id, status: 'running', startedAt: Date.now() - 180_000, warnings: [] })
+    if (cancelled) store.requestCancel(id)
+    assert.equal(store.scan(id).status, cancelled ? 'cancelled' : 'failed')
+    assert.equal(butler.capacity(root.id)[0].status, store.scan(id).status)
+    const release = store.holdScan(id)
+    try { assert.throws(() => butler.cleanIndex(root.id, id, null), { code: 'SFB_BUSY' }) }
+    finally { release() }
+    assert.ok(butler.cleanIndex(root.id, id, null).deleted)
+  }
+  const { readdir } = await import('node:fs/promises')
+  assert.deepEqual((await readdir(config.stateDir)).filter((name) => name.startsWith('scan-')), [])
+})
+
+test('只读祖先下可写子目录支持重命名和撤销，直接父目录仍须可写', moveOptions, async (t) => {
+  const { root, butler, rootPath } = await fixture(t)
+  const parent = join(rootPath, 'ro'), child = join(parent, 'sub')
+  await mkdir(child, { recursive: true })
+  await writeFile(join(child, 'a.txt'), 'data')
+  await chmod(parent, 0o500)
+  try {
+    const plan = await planned(butler, root, { mode: 'rename', renameTemplate: 'b' })
+    const batch = await butler.operations.wait(submit(butler, plan).id)
+    assert.equal(await readFile(join(child, 'b.txt'), 'utf8'), 'data')
+    assert.equal((await butler.operations.wait(submit(butler, butler.undoPreview(batch.id)).id)).successCount, 1)
+    await chmod(child, 0o500)
+    const blocked = await planned(butler, root, { mode: 'rename', renameTemplate: 'b' })
+    assert.equal(blocked.operations[0].conflict, 'SFB_PERMISSION_DENIED')
+  } finally { await chmod(parent, 0o700); await chmod(child, 0o700) }
 })

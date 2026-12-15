@@ -116,6 +116,11 @@ export class Operations {
       throw new ButlerError('SFB_APPROVAL_REQUIRED', '审批无效或归属其他用户。')
     }
     const { data, batchId } = record
+    // A consumed approval can only identify its original batch, never authorize a new one.
+    if (batchId) {
+      if (data.planDigest !== expectedDigest) throw new ButlerError('SFB_PLAN_MISMATCH', '审批与预览不匹配。')
+      return this.batch(batchId)
+    }
     if (data.expiresAt <= Date.now()) throw new ButlerError('SFB_APPROVAL_EXPIRED', '审批已过期，请重新确认。')
     if (data.planDigest !== expectedDigest || this.store.planSummary(planId)?.digest !== expectedDigest) {
       if (!this.store.planSummary(planId)) throw new ButlerError('SFB_PLAN_NOT_FOUND', '计划不存在或授权已撤销。')
@@ -124,7 +129,7 @@ export class Operations {
     if (this.writable(data.rootId).revision !== data.rootRevision) {
       throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '目录权限已变化。')
     }
-    return batchId ? this.batch(batchId) : null
+    return null
   }
 
   start(planId: string, expectedDigest: string, token: string, ownerId: string) {
@@ -305,7 +310,8 @@ export class Operations {
       let selectedSkipped = false
       if (interrupted === 'SFB_INTERRUPTED') batch.interrupted = true
       for (let entry of this.store.journal(batch.id)) {
-        if (entry.state === inspect && this.store.resolution(entry.operation.id)?.state !== 'resolved_manual') {
+        const inspecting = entry.state === inspect && this.store.resolution(entry.operation.id)?.state !== 'resolved_manual'
+        if (inspecting) {
           entry = this.#inspectRecovery(batch, entry)
           this.store.saveEntry(entry)
         }
@@ -316,7 +322,7 @@ export class Operations {
         }
         if (entry.state === 'skipped' && entry.operation.selected) selectedSkipped = true
         this.#increment(batch, entry)
-        this.store.settle(batch, entry)
+        this.store.settle(batch, entry, inspecting)
       }
       if (batch.finishedAt) batch.lastReconciledAt = Date.now()
       batch.finishedAt ??= Date.now()

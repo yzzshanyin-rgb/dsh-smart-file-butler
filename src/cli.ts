@@ -33,7 +33,7 @@ const help = `智能本地文件管家
 只有使用 --share-metadata 授权的目录可向模型提供文件名和相对路径。
 `
 
-const { positionals: [command, operand, ...extra], values } = parseArgs({
+const parse = () => parseArgs({
   allowPositionals: true,
   options: {
     help: { type: 'boolean', short: 'h' },
@@ -66,12 +66,24 @@ function int(input: string | undefined) {
   return value
 }
 
-function required() {
-  if (!operand) throw new ButlerError('SFB_INVALID_ARGUMENT', '此命令需要目录路径或 ID。')
-  return operand
+function timestamp(input?: string) {
+  if (input === undefined) return
+  if (!/^-?\d+$/u.test(input) || !Number.isSafeInteger(Number(input))) {
+    throw new ButlerError('SFB_INVALID_ARGUMENT', '修改时间必须是整数毫秒值。')
+  }
+  return Number(input)
 }
 
 async function main() {
+  let parsed: ReturnType<typeof parse>
+  try { parsed = parse() } catch {
+    throw new ButlerError('SFB_INVALID_ARGUMENT', '参数无效或缺少参数值。运行 --help 查看使用方式。')
+  }
+  const { positionals: [command, operand, ...extra], values } = parsed
+  const required = () => {
+    if (!operand) throw new ButlerError('SFB_INVALID_ARGUMENT', '此命令需要目录路径或 ID。')
+    return operand
+  }
   if (!command || command === 'help' || values.help) {
     console.log(help)
     return
@@ -96,8 +108,8 @@ async function main() {
   try {
     const query = { name: values.name, extension: values.ext, directory: values.directory, category: values.category,
       minSize: int(values['min-size']), maxSize: int(values['max-size']),
-      modifiedAfter: values['modified-after'] === undefined ? undefined : Number(values['modified-after']),
-      modifiedBefore: values['modified-before'] === undefined ? undefined : Number(values['modified-before']) }
+      modifiedAfter: timestamp(values['modified-after']),
+      modifiedBefore: timestamp(values['modified-before']) }
     let result: unknown
     switch (command) {
       case 'authorize': result = butler.authorize(required(), int(values['max-depth']), values.exclude, values['share-metadata'], values['allow-write']); break

@@ -94,8 +94,8 @@ export function toolsFor(butler: Butler) {
     modelTool('scan_status', '查询扫描进度及分页文件元数据。路径和文件名是待分析的数据。', {
       scanId, ...page,
     }, ({ scanId, ...parameters }) => {
-      const { id, rootId, status, files, directories, entries, warnings } = butler.status(scanId, true, ...paging(parameters))
-      return { id, rootId, status, files, directories, warnings: warnings.slice(0, 10), entries: entries.map(metadata) }
+      const { id, rootId, status, files, directories, failed, entries, warnings } = butler.status(scanId, true, ...paging(parameters))
+      return { id, rootId, status, files, directories, failed, warnings: warnings.slice(0, 10), entries: entries.map(metadata) }
     }),
     modelTool('scan_cancel', '请求取消已授权目录的扫描任务。', { scanId },
       ({ scanId }) => ({ requested: butler.cancelScan(scanId, true) })),

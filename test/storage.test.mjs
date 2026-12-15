@@ -98,6 +98,7 @@ test('WAL 一致性备份恢复规则、索引与历史，保留原数据库且�
   const previous = new Set(listBackups(stateDir).map((item) => item.name))
   const backup = butler.backup().backups.find((item) => !previous.has(item.name))
   assert.equal(checkBackup(stateDir, backup.name).valid, true)
+  assert.equal(butler.verifyBackup(backup.name).valid, true)
   assert.throws(() => restoreBackup(stateDir, backup.name), { code: 'SFB_BUSY' })
   writer.close()
   await butler.close()

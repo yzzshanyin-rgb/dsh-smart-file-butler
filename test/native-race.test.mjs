@@ -45,9 +45,13 @@ async function runRace(t, operation, sourceMarker, destination, concurrentChange
   const first = await Promise.race([once(child.stdout, 'data').then(([data]) => data.toString()), exited.then(([status]) => status)])
   assert.equal(first, 'ready', operation)
   await concurrentChange(root, outside)
+  let output = ''
+  child.stdout.on('data', (chunk) => { output += chunk })
+  const closed = once(child, 'close')
   child.stdin.end('y')
   const [status] = await exited
-  return { status, root, outside }
+  await closed
+  return { status, root, outside, output: output.trim() }
 }
 
 test('最终系统调用禁止覆盖在预检之后出现的目标', options, async (t) => {
@@ -82,4 +86,18 @@ test('后置复核失败返回独立的待核实退出码', options, async (t) =
     rename(join(root, 'target/source.txt'), join(root, 'target/review.txt')))
   assert.equal(status, 6)
   assert.equal(await readFile(join(root, 'target/review.txt'), 'utf8'), 'original')
+})
+
+test('源在复核前变化时不会创建目标目录', options, async (t) => {
+  const { status, root } = await runRace(t, 'source changed', 'const int pinned = openat', 'target/new/source.txt',
+    (root) => writeFile(join(root, 'source.txt'), 'changed'))
+  assert.equal(status, 1)
+  await assert.rejects(readFile(join(root, 'target/new')), { code: 'ENOENT' })
+})
+
+test('建目录后目标被抢占，助手返回已核验的父目录身份', options, async (t) => {
+  const { status, root, output } = await runRace(t, 'collision', 'const unsigned int flags', 'target/new/source.txt',
+    (root) => writeFile(join(root, 'target/new/source.txt'), 'existing'))
+  assert.equal(status, 2)
+  assert.equal(output, ['target', 'target/new'].map((path) => identity(statSync(join(root, path), { bigint: true }))).join(','))
 })

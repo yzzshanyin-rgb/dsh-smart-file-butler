@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { extname, posix } from 'node:path'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises'
 import { suggestWithAI, suggestionEndpoint } from './ai.js'
 import { classify, contentClassification, matches, validateRules } from './classification.js'
 import { fingerprint, Guard, identity } from './guard.js'
@@ -9,7 +9,7 @@ import { changed, digest, filters, makeScope, matchesFilter, rulesRevision } fro
 import type { Filters } from './scope.js'
 import { planFor } from './plans.js'
 import { Store } from './store.js'
-import { listBackups, stateDirectory } from './state.js'
+import { checkBackup, listBackups, stateDirectory } from './state.js'
 import { ButlerError, errorCode } from './types.js'
 import type { FileRecord, Log, PlanOptions, PrivacyLevel, Root, Scan, Settings } from './types.js'
 
@@ -101,6 +101,10 @@ export class Butler {
     return { restored: this.#store.restored, backups: listBackups(this.#store.path) }
   }
 
+  verifyBackup(name: string) {
+    return checkBackup(this.#store.path, name)
+  }
+
   backup() {
     this.#store.backup()
     return this.database()
@@ -178,7 +182,7 @@ export class Butler {
   #validateRootSettings(maxDepth: number, exclude: string[], aiPrivacy?: PrivacyLevel) {
     if (!Number.isSafeInteger(maxDepth) || maxDepth < 0 || maxDepth > this.config.maxDepth ||
       (aiPrivacy !== undefined && ![0, 1, 2, 3].includes(aiPrivacy)) ||
-      exclude.length > 100 || exclude.some((pattern) => !pattern || pattern.length > 255 || pattern.includes('\0'))) {
+      exclude.length > 100 || exclude.some((pattern) => !pattern || pattern.startsWith('/') || pattern.length > 255 || pattern.includes('\0'))) {
       throw new ButlerError('SFB_INVALID_CONFIG', '请检查目录深度和排除规则。')
     }
   }
@@ -285,8 +289,13 @@ export class Butler {
     if (model) {
       const visible = this.#visibleFiles(id, root, true, false)
       const files = visible.filter((entry) => entry.kind === 'file').length
-      const warnings = scan.warnings.filter((warning) => visible.some((file) => file.relativePath === warning.path))
-      return { ...scan, files, directories: visible.length - files, skipped: 0, failed: warnings.length, warnings,
+      // A failed read has no entry. Recheck retained paths directly and use
+      // overflow counts only while the privacy snapshot is still current.
+      const hidden = this.#store.privateNames(root.path)
+      const warnings = scan.warnings.filter(({ path }) => !path || !hidden(path))
+      const { warningOverflow, ...summary } = scan
+      const extra = warningOverflow?.visibility === this.#store.visibility(true) ? warningOverflow.visible : 0
+      return { ...summary, files, directories: visible.length - files, skipped: 0, failed: warnings.length + extra, warnings,
         entries: visible.slice(offset, offset + limit) }
     }
     return { ...scan, counts: scan.generation ? this.#store.counts(id) : undefined, entries: limit > 0 ? this.#store.page(id, offset, limit) : [] }
@@ -342,9 +351,14 @@ export class Butler {
     const batch: FileRecord[] = []
     let heartbeat = scan.startedAt
     let visited = 0
+    const hidden = this.#store.privateNames(root.path)
     const warn = (path: string, code: string) => {
       scan.failed++
       if (scan.warnings.length < 100) scan.warnings.push({ path, code })
+      else {
+        scan.warningOverflow ??= { visibility: this.#store.visibility(true), visible: 0 }
+        if (!path || !hidden(path)) scan.warningOverflow.visible++
+      }
     }
     const check = () => {
       signal.throwIfAborted()
@@ -511,7 +525,7 @@ export class Butler {
         await setImmediate(undefined, { signal })
         if (!this.#validJob(job)) throw changed()
         if ([...this.#duplicatesById.values()].filter((item) => item.status === 'running').length < 2) break
-        await new Promise((resolve) => setTimeout(resolve, 50))
+        await sleep(50, undefined, { signal })
       } while (true)
       job.status = 'running'
       const result = await this.#duplicates(job.scanId, job.minSize, 100_000, false, signal, job.progress)
@@ -522,7 +536,7 @@ export class Butler {
     } catch {
       job.status = signal.aborted ? 'cancelled' : 'failed'
     } finally {
-      job.expires = Date.now() + 1_800_000
+      job.expires ??= Date.now() + 1_800_000
       if (this.#duplicatesById.has(job.jobId)) {
         this.#duplicatesById.delete(job.jobId)
         this.#duplicatesById.set(job.jobId, job)
@@ -533,7 +547,11 @@ export class Butler {
 
   duplicateStatus(owner: string, id: string, cancel = false) {
     const job = this.#duplicateJob(owner, id)
-    if (cancel && !job.expires) { job.controller.abort(); job.status = 'cancelled' }
+    if (cancel && !job.expires) {
+      job.status = 'cancelled'
+      job.expires = Date.now() + 1_800_000
+      job.controller.abort()
+    }
     return { jobId: id, status: job.status, scanId: job.scanId, ...job.progress,
       groupCount: job.result?.groupCount, failed: job.result?.failed }
   }

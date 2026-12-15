@@ -216,6 +216,18 @@ static int probe(const char *root) {
   return writable ? OK : DENIED;
 }
 
+static int verify_source(int src, const char *name, const char *root, const char *from, const char *fingerprint) {
+  struct stat current;
+  char expected[256];
+  const int pinned = openat(src, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
+  if (pinned < 0) return error_status(errno);
+  const bool unchanged = fstat(pinned, &current) == 0 && S_ISREG(current.st_mode) &&
+    format_fingerprint(&current, expected) && !strcmp(expected, fingerprint) &&
+    matches_path(ROOT_FD, root) && current.st_nlink == 1 && matches_path(pinned, from);
+  close(pinned);
+  return unchanged ? OK : SOURCE_CHANGED;
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--probe") && argv[2][0] == '/') return probe(argv[2]);
   if (argc != 7 || argv[1][0] != '/' || !relative_path(argv[2])) return DENIED;
@@ -245,16 +257,15 @@ int main(int argc, char **argv) {
   result = ensure_parent(root, source_copy, root_info.st_dev, argv[5], &src, src_ids);
   if (result != OK) return result;
   if (opened.st_nlink != 1 || !matches_path(SOURCE_FD, from)) return SOURCE_CHANGED;
-  result = ensure_parent(root, target_copy, root_info.st_dev, argv[6], &dst, dst_ids);
+  result = verify_source(src, name, root, from, argv[4]);
   if (result != OK) return result;
-
-  const int pinned = openat(src, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC);
-  if (pinned < 0) return error_status(errno);
-  const bool unchanged = fstat(pinned, &current) == 0 && S_ISREG(current.st_mode) &&
-    format_fingerprint(&current, expected) && !strcmp(expected, argv[4]) &&
-    matches_path(ROOT_FD, root) && current.st_nlink == 1 && matches_path(pinned, from);
-  close(pinned);
-  if (!unchanged) return SOURCE_CHANGED;
+  result = ensure_parent(root, target_copy, root_info.st_dev, argv[6], &dst, dst_ids);
+  // Only fully checked components enter dst_ids. Even a later failure can
+  // leave directories behind. The caller independently reopens each prefix.
+  puts(dst_ids);
+  if (result != OK) return result;
+  result = verify_source(src, name, root, from, argv[4]);
+  if (result != OK) return result;
 
   const unsigned int flags = RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH;
   if (!parent_matches(src, from) || !parent_matches(dst, to)) return PARENT_CHANGED;
@@ -270,6 +281,5 @@ int main(int argc, char **argv) {
   close(committed);
   if (!confirmed) return UNCERTAIN;
   if (fstatat(ROOT_FD, source, &current, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) return UNCERTAIN;
-  puts(dst_ids);
   return OK;
 }

@@ -241,7 +241,7 @@ async function startScan() {
 }
 
 const duplicateJobs = new Map()
-async function scans(forDuplicates = false) {
+async function scans(forDuplicates = false, search = state.search) {
   const request = renderId
   const rootId = state.root
   const info = await api('overview', { rootId: state.root })
@@ -327,7 +327,7 @@ async function scans(forDuplicates = false) {
   if (['completed', 'partial'].includes(scan.status)) {
     const classification = { counts: scan.counts ?? {} }
     content.append(section('扫描时分类', metrics(...Object.entries(classification.counts))))
-    const applied = state.search ?? {}
+    const applied = search ?? {}
     const controls = {
       name: input('text', applied.name, '文件名关键字'), extension: input('text', applied.extension, '例如 pdf'),
       directory: input('text', applied.directory, '例如 工作/文档'),
@@ -343,7 +343,11 @@ async function scans(forDuplicates = false) {
       next.setDate(next.getDate() + 1)
       query.modifiedBefore = next.getTime() - 1
     }
-    const result = await api('search', { scanId: scan.id, ...query, offset: state.offset, limit: pageSize })
+    const offset = search === state.search ? state.offset : 0
+    const result = await api('search', { scanId: scan.id, ...query, offset, limit: pageSize })
+    if (request !== renderId) return content
+    state.offset = offset
+    state.search = search
     const filtered = result.scope.kind === 'filtered'
     const generate = async (all) => {
       if (all && !confirm(`将范围从 ${result.total} 个匹配文件扩大到本次扫描的全部 ${scan.files} 个文件？`)) return
@@ -359,8 +363,8 @@ async function scans(forDuplicates = false) {
     const values = () => Object.fromEntries(Object.entries(controls).filter(([, control]) => control.value !== '').map(([key, c]) => [key, c.value]))
     const form = toolbar(...Object.values(controls).map((control, i) => field(
       ['文件名', '扩展名', '目录', '分类', '最小字节数', '最大字节数', '修改日期自', '修改日期至'][i], control)),
-      button('查找', () => { state.search = values(); return page(0) }),
-      button('清除筛选', () => { state.search = null; return page(0) }))
+      button('查找', () => render(values())),
+      button('清除筛选', () => render({})))
     form.addEventListener('input', () => {
       const dirty = JSON.stringify(applied) !== JSON.stringify(values())
       preview.disabled = dirty || !result.total
@@ -661,7 +665,8 @@ async function history(recovering = false) {
   if (batch.status === 'running') schedule()
   return section(batch.kind === 'undo' ? '撤销结果' : '整理结果', el('p', batch.rootPath),
     metrics(['状态', pretty(batch.status)], ['成功', batch.successCount], ['失败', batch.failedCount], ['已选', batch.selectedCount ?? '—'], ['未选择', batch.unselectedCount ?? '—'], ['保留', batch.blockedCount ?? '—'],
-      ['已选但未执行', batch.skippedCount - (batch.unselectedCount ?? 0) - (batch.blockedCount ?? 0)], ['待核实', batch.recoveryCount]),
+      ['已选但未执行', batch.selectedCount == null || batch.unselectedCount == null || batch.blockedCount == null
+        ? '—' : batch.skippedCount - batch.unselectedCount - batch.blockedCount], ['待核实', batch.recoveryCount]),
     toolbar(button(recovering ? '返回异常恢复' : '返回历史', () => view(recovering ? 'recovery' : 'history')),
       batch.status === 'running' ? button('停止未开始的操作', async () => { await api('batch-cancel', { batchId: batch.id }); await render() }) : null,
       batch.recoveryCount ? button('核实文件状态', async () => { await api('reconcile', { batchId: batch.id }); await render() }) : null,
@@ -938,7 +943,7 @@ function schedule() {
   poll = setTimeout(() => render().catch(showError), 1000)
 }
 
-async function render() {
+async function render(search) {
   clearTimeout(poll)
   const id = ++renderId
   const titles = { capacity: '索引容量', overview: '概览', scan: '扫描与分类', duplicates: '重复文件', plan: '整理预览',
@@ -953,7 +958,7 @@ async function render() {
       state.view === 'capacity' ? await capacityView() : state.view === 'recovery' ? await recoveryView() : state.view === 'settings' ? await settingsView()
       : state.view === 'history' ? await history() :
       !state.root || state.view === 'overview' ? await overview() :
-      state.view === 'scan' ? await scans() : state.view === 'duplicates' ? await scans(true) : await planView()
+      state.view === 'scan' ? await scans(false, search) : state.view === 'duplicates' ? await scans(true) : await planView()
     if (id === renderId) panel.replaceChildren(el('h2', titles[state.view]), body)
   } finally {
     if (id === renderId) panel.setAttribute('aria-busy', 'false')
@@ -991,10 +996,22 @@ async function syncAccess() {
   await view('overview')
   notify(latest ? '目录权限已更新，请重新核对。' : '原目录权限已撤销。')
 }
-window.addEventListener('focus', () => syncAccess().catch(showError))
-setInterval(() => {
-  if (!document.hidden && state.root) syncAccess().catch(showError)
-}, 5000)
+let checkingAccess = false
+async function checkAccess() {
+  if (checkingAccess || document.hidden || !state.root) return
+  checkingAccess = true
+  try { await syncAccess() } catch (error) {
+    if (error.code === 'SFB_FORBIDDEN') {
+      clearInterval(accessTimer)
+      clearTimeout(poll)
+      window.removeEventListener('focus', checkAccess)
+      error.hint = '请刷新页面，重新登录 DSH 后再核对操作。'
+    }
+    showError(error)
+  } finally { checkingAccess = false }
+}
+window.addEventListener('focus', checkAccess)
+const accessTimer = setInterval(checkAccess, 5000)
 async function initialize() {
   state.database = await api('database')
   if (state.database.degraded) {

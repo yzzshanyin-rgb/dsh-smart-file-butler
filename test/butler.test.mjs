@@ -206,11 +206,22 @@ test('扫描隔离权限错误，并继续读取其他文件', { skip: process.g
   await writeFile(restricted, 'blocked')
   await chmod(restricted, 0o000)
   await writeFile(join(rootPath, 'ok.txt'), 'readable')
-  const root = butler.authorize(rootPath)
+  const root = butler.authorize(rootPath, 6, [], true)
   const result = await scan(butler, root)
   assert.equal(result.status, 'partial')
   assert.equal(result.files, 1)
   assert.deepEqual(result.warnings, [{ path: 'restricted.txt', code: 'SFB_PERMISSION_DENIED' }])
+  const tool = toolsFor(butler).find((tool) => tool.name === 'smart_file_scan_status')
+  const status = async () => (await tool.execute({ scanId: result.id }, { signal: new AbortController().signal })).data
+  assert.deepEqual((await status()).warnings, result.warnings)
+  assert.equal((await status()).failed, 1)
+  const { DatabaseSync } = await import('node:sqlite')
+  const { pathKey } = await import('../dist/store.js')
+  const db = new DatabaseSync(join(butler.config.stateDir, 'butler.sqlite3'))
+  try { db.prepare('INSERT INTO private_names VALUES (?, ?)').run(pathKey(restricted), '') }
+  finally { db.close() }
+  assert.deepEqual((await status()).warnings, [])
+  assert.equal((await status()).failed, 0)
 })
 
 test('计划校验不同层级的路径和大小写等效的目录名', async (t) => {
@@ -304,6 +315,9 @@ test('125 组查重分页不重算、会话隔离、取消、过期与权限失�
   const cancelled = start()
   assert.equal(start(), cancelled)
   assert.equal(butler.duplicateStatus('a', cancelled, true).status, 'cancelled')
+  const replacement = start()
+  assert.notEqual(replacement, cancelled)
+  butler.duplicateStatus('a', replacement, true)
   await setTimeout(10)
   assert.equal(hash.mock.callCount(), 0)
   const id = start()
@@ -382,4 +396,37 @@ test('隐私标记按身份跨根生效，先过滤再分页、统计和查重',
   save.run(join(rootPath, 'b.txt').normalize('NFC').toLowerCase(), '')
   await assert.rejects(pending, { code: 'SFB_SCOPE_CHANGED' })
   assert.equal((await butler.duplicates(run.id, 0, 10, true)).groupCount, 0)
+})
+
+test('文件占用目标父路径按目标冲突报告', async (t) => {
+  const { rootPath, butler } = await fixture(t)
+  for (const name of ['文档', 'a.txt']) await writeFile(join(rootPath, name), name)
+  const result = await scan(butler, butler.authorize(rootPath))
+  const plan = await butler.createPlan(result.id)
+  assert.equal(plan.operations.find((op) => op.source === 'a.txt').conflict, 'SFB_TARGET_EXISTS')
+})
+
+test('配置及命令行参数错误返回结构化错误', async (t) => {
+  const { spawnSync } = await import('node:child_process')
+  const { config } = await fixture(t)
+  assert.throws(() => settings({ maxDepth: -1 }), { code: 'SFB_INVALID_CONFIG' })
+  for (const args of [['--unknown'], ['search', 'id', '--modified-after', ''], ['search', 'id', '--modified-before', '1e2']]) {
+    const result = spawnSync(process.execPath, ['--no-warnings', 'dist/cli.js', '--state-dir', config.stateDir, ...args],
+      { cwd: resolvedPath, encoding: 'utf8' })
+    assert.equal(result.status, 1)
+    assert.equal(JSON.parse(result.stderr).error.code, 'SFB_INVALID_ARGUMENT')
+  }
+})
+
+test('模型对根级错误和超过告警上限的失败给出计数', async (t) => {
+  const { Guard } = await import('../dist/guard.js')
+  const { butler, rootPath } = await fixture(t)
+  const root = butler.authorize(rootPath, 6, [], true)
+  t.mock.method(Guard.prototype, 'list', () => Array.from({ length: 120 }, () => ['', 'error']))
+  const result = await scan(butler, root)
+  const view = butler.status(result.id, true)
+  assert.equal(view.failed, 120)
+  assert.equal(view.warnings.length, 100)
+  assert.deepEqual(view.warnings[0], { path: '', code: 'SFB_ENTRY_UNREADABLE' })
+  assert.equal(view.warningOverflow, undefined)
 })

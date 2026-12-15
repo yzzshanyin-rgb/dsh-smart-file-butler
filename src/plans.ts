@@ -25,8 +25,10 @@ export function summarizePlan(operations: Operation[]) {
     selectedCount: moves + renames, operationCount: moves + renames, skipped: blockedCount, unselectedCount, blockedCount }
 }
 
+type TargetEntry = { name: string; kind: 'directory' | 'file' | 'other' }
+
 export class Targets {
-  readonly #cache = new Map<string, Map<string, string[]>>()
+  readonly #cache = new Map<string, Map<string, TargetEntry[]>>()
   readonly #reserved = new Map<string, { path: string; directory: boolean }>()
 
   constructor(readonly guard: Guard, readonly root: Root) {}
@@ -38,7 +40,8 @@ export class Targets {
       const matches = this.children(directory).get(collisionKey(name))
       if (!matches?.length) return
       if (index === components.length - 1) return 'SFB_TARGET_EXISTS'
-      if (matches.length !== 1 || matches[0]!.normalize('NFC') !== name.normalize('NFC')) return 'SFB_PARENT_CHANGED'
+      if (matches.length !== 1 || matches[0]!.name.normalize('NFC') !== name.normalize('NFC')) return 'SFB_PARENT_CHANGED'
+      if (matches[0]!.kind === 'file') return 'SFB_TARGET_EXISTS'
       directory = posix.join(directory, name)
     }
   }
@@ -75,12 +78,12 @@ export class Targets {
     if (entries.truncated) {
       throw new ButlerError('SFB_TARGET_UNVERIFIED', '目标目录过大，暂无法确认冲突。')
     }
-    const names = new Map<string, string[]>()
+    const names = new Map<string, TargetEntry[]>()
     for (const [name, kind] of entries) {
       if (kind === 'error') throw new ButlerError('SFB_TARGET_UNVERIFIED', '目标目录包含无法识别的路径。')
       const key = collisionKey(name)
       const same = names.get(key) ?? []
-      same.push(name)
+      same.push({ name, kind })
       names.set(key, same)
     }
     this.#cache.set(path, names)

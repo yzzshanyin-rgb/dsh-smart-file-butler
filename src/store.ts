@@ -10,6 +10,12 @@ import { createBackup, listBackups, privatePath, schemaVersion, stateDatabase, s
 import { ButlerError } from './types.js'
 import type { Approval, Batch, FileRecord, JournalEntry, Operation, Plan, Root, Rule, Scan } from './types.js'
 
+const scanTimeout = 120_000
+const effectiveStatus = `CASE WHEN json_extract(s.data,'$.status') IN ('pending','running')
+  AND (heartbeat < ? OR json_extract(s.data,'$.invalidated')=1)
+  THEN CASE WHEN cancel_requested OR json_extract(s.data,'$.invalidated')=1 THEN 'cancelled' ELSE 'failed' END
+  ELSE json_extract(s.data,'$.status') END`
+
 export class Store {
   readonly #db: DatabaseSync
   readonly #lock: number
@@ -277,9 +283,9 @@ export class Store {
 
   impact(id: string) {
     const row = this.#db.prepare(`
-      SELECT count(*) AS scans, sum(CASE WHEN json_extract(data,'$.status') IN ('pending','running') THEN 1 ELSE 0 END) AS running
-      FROM scans WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL
-    `).get(id)!
+      SELECT count(*) AS scans, sum(CASE WHEN (${effectiveStatus}) IN ('pending','running') THEN 1 ELSE 0 END) AS running
+      FROM scans s WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL
+    `).get(Date.now() - scanTimeout, id)!
     const plans = this.#db.prepare(`SELECT count(*) AS n FROM plans WHERE root_id=? AND expires_at>?
       AND id NOT IN (SELECT plan_id FROM batches)`).get(id, Date.now())!
     return { scans: Number(row.scans), running: Number(row.running), plans: Number(plans.n) }
@@ -297,14 +303,18 @@ export class Store {
       const rescan = root.maxDepth !== current.maxDepth || JSON.stringify(root.exclude) !== JSON.stringify(current.exclude)
       root.revision = randomUUID()
       this.#db.prepare('UPDATE roots SET data=? WHERE id=?').run(JSON.stringify(root), root.id)
-      this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(id)
-      this.#db.prepare('DELETE FROM plans WHERE root_id=? AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)').run(id)
-      this.#db.prepare(`UPDATE scans SET cancel_requested=1, data=json_set(data,'$.invalidated',json('true'),'$.status',
-        CASE WHEN json_extract(data,'$.status') IN ('pending','running') THEN 'cancelled' ELSE json_extract(data,'$.status') END)
-        WHERE root_id=? AND (? OR json_extract(data,'$.status') IN ('pending','running'))`).run(id, Number(rescan))
+      this.#invalidateRoot(id, rescan)
       this.releaseExpired()
       return { root, changed: true }
     })
+  }
+
+  #invalidateRoot(id: string, rescan: boolean) {
+    this.#db.prepare('DELETE FROM approvals WHERE batch_id IS NULL AND plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(id)
+    this.#db.prepare('DELETE FROM plans WHERE root_id=? AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)').run(id)
+    this.#db.prepare(`UPDATE scans SET cancel_requested=1, data=json_set(data,'$.invalidated',json('true'),'$.status',
+      CASE WHEN json_extract(data,'$.status') IN ('pending','running') THEN 'cancelled' ELSE json_extract(data,'$.status') END)
+      WHERE root_id=? AND (? OR json_extract(data,'$.status') IN ('pending','running'))`).run(id, Number(rescan))
   }
 
   visibility(model: boolean) {
@@ -322,9 +332,9 @@ export class Store {
         if (!row || row.plan_id !== plan.id || row.state !== 'preview' || row.version !== op.retryVersion) throw this.staleRecovery()
       }
     }
-    if (plan.undoBatchId) return
+    // Recovery replays explicitly reviewed targets, independent of classification rules.
+    if (plan.undoBatchId || plan.retryBatchId) return
     if (rulesRevision(this.rules()) !== plan.ruleVersion) throw new ButlerError('SFB_RULES_STALE', '全局规则已更新，请重新预览。')
-    if (plan.retryBatchId) return
     const scope = plan.scope
     const scan = this.scan(plan.scanId)
     if (!scope || !scan || scan.invalidated || !scan.generation) throw changed()
@@ -381,7 +391,9 @@ export class Store {
   }
 
   addApproval(approval: Approval) {
-    this.#db.prepare('DELETE FROM approvals WHERE expires_at<?').run(approval.createdAt)
+    this.#db.prepare(`DELETE FROM approvals WHERE expires_at<? AND (batch_id IS NULL OR
+      (expires_at<? AND NOT EXISTS (SELECT 1 FROM batches WHERE id=approvals.batch_id AND finished_at IS NULL)))`)
+      .run(approval.createdAt, approval.createdAt - 8 * 3_600_000)
     this.#db.prepare('INSERT INTO approvals VALUES (?, ?, ?, NULL, ?)')
       .run(approval.tokenHash, approval.planId, approval.expiresAt, JSON.stringify(approval))
   }
@@ -505,7 +517,7 @@ export class Store {
     }
   }
 
-  settle(batch: Batch, { operation: op, state, code }: JournalEntry) {
+  settle(batch: Batch, { operation: op, state, code }: JournalEntry, inspected: boolean) {
     if (!op.selected) return
     const uncertain = state === 'needs_recovery'
     const ready = state === 'skipped' && code === 'SFB_INTERRUPTED'
@@ -521,11 +533,7 @@ export class Store {
         return
       }
     }
-    if (!uncertain && !ready && !batch.interrupted) {
-      if (done && batch.finishedAt) this.#db.prepare(`UPDATE recovery SET state='resolved',version=version+1,updated_at=?
-        WHERE original_id=? AND state='uncertain'`).run(Date.now(), op.id)
-      return
-    }
+    if (!uncertain && !ready && !(inspected && done)) return
     const next = uncertain ? 'uncertain' : ready ? 'ready' : 'resolved'
     this.#db.prepare(`INSERT INTO recovery(original_id,batch_id,state,version,updated_at) VALUES(?,?,?,1,?)
       ON CONFLICT(original_id) DO UPDATE SET state=excluded.state,version=version+1,updated_at=excluded.updated_at
@@ -545,9 +553,7 @@ export class Store {
       const affected = [item.data.operation.source, item.data.operation.target!].map((path) => pathKey(resolve(batch.rootPath, path)))
       for (const root of this.roots()) {
         if (!affected.some((path) => overlaps(pathKey(root.path), path))) continue
-        this.#db.prepare("UPDATE scans SET data=json_set(data,'$.invalidated',json('true')),cancel_requested=1 WHERE root_id=?").run(root.id)
-        this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(root.id)
-        this.#db.prepare('DELETE FROM plans WHERE root_id=? AND id NOT IN (SELECT plan_id FROM batches WHERE finished_at IS NULL)').run(root.id)
+        this.#invalidateRoot(root.id, true)
       }
       this.releaseExpired()
     }
@@ -638,7 +644,7 @@ export class Store {
 
   revoke(id: string) {
     return this.transaction(() => {
-      this.#db.prepare('DELETE FROM approvals WHERE plan_id IN (SELECT id FROM plans WHERE root_id=?)').run(id)
+      this.#db.prepare("DELETE FROM approvals WHERE json_extract(data,'$.rootId')=?").run(id)
       const revoked = this.#db.prepare('DELETE FROM roots WHERE id=?').run(id).changes !== 0
       this.releaseExpired()
       return revoked
@@ -650,7 +656,7 @@ export class Store {
     const scan = decode<Scan>(row?.data)
     if (scan?.invalidated) return
     if (scan && (scan.status === 'pending' || scan.status === 'running') &&
-        Date.now() - Number(row?.heartbeat) > 120_000) {
+        Date.now() - Number(row?.heartbeat) > scanTimeout) {
       scan.status = row?.cancel_requested ? 'cancelled' : 'failed'
       scan.finishedAt = Number(row?.heartbeat)
       scan.warnings.push({ path: '', code: 'SFB_SCAN_INTERRUPTED' })
@@ -660,26 +666,26 @@ export class Store {
 
   holdScan(id: string) {
     if (!/^[a-f0-9-]{36}$/u.test(id)) throw changed()
-    const fd = this.guard.lock(join(this.path, 'scan-' + id + '.lock'), true)
+    const fd = this.guard.lock(join(this.path, 'index.lock'), true)
     if (fd === undefined) throw new ButlerError('SFB_BUSY', '索引正在清理。', true)
     return () => closeSync(fd)
   }
 
   capacity(rootId: string) {
-    return this.#db.prepare(`SELECT s.id, s.started_at, s.sealed, s.generation, json_extract(s.data,'$.status') AS status,
+    return this.#db.prepare(`SELECT s.id, s.started_at, s.sealed, s.generation, (${effectiveStatus}) AS status,
         count(e.relative_path) AS entries, coalesce(sum(length(CAST(e.data AS BLOB))),0) AS bytes,
         EXISTS(SELECT 1 FROM plans p WHERE p.scan_id=s.id AND p.expires_at>?) OR
         EXISTS(SELECT 1 FROM batches b WHERE json_extract(b.data,'$.scanId')=s.id AND
           (b.finished_at IS NULL OR EXISTS(SELECT 1 FROM recovery r WHERE r.batch_id=b.id AND
             r.state IN ('running','preview','tracking','uncertain','ready')))) AS referenced
       FROM scans s LEFT JOIN entries e ON s.id=e.scan_id WHERE s.root_id=? GROUP BY s.id ORDER BY s.started_at DESC`)
-      .all(Date.now(), rootId)
+      .all(Date.now() - scanTimeout, Date.now(), rootId)
   }
 
   cleanIndex(rootId: string, id: string, generation: string | null) {
     if (!/^[a-f0-9-]{36}$/u.test(id)) throw changed()
-    const fd = this.guard.lock(join(this.path, 'scan-' + id + '.lock'))
-    if (fd === undefined) throw new ButlerError('SFB_BUSY', '查重任务正在使用此扫描。', true)
+    const fd = this.guard.lock(join(this.path, 'index.lock'))
+    if (fd === undefined) throw new ButlerError('SFB_BUSY', '查重任务正在使用索引，请稍后清理。', true)
     try {
       return this.transaction(() => {
         if (!this.root(rootId) || this.root(rootId)?.needsReauthorization) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '请先授权目录。')
@@ -806,7 +812,7 @@ export class Store {
   }
 
   scans(rootId: string, limit = 20) {
-    return this.#db.prepare("SELECT id FROM scans WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL ORDER BY started_at DESC LIMIT ?")
+    return this.#db.prepare("SELECT id FROM scans s WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL ORDER BY started_at DESC LIMIT ?")
       .all(rootId, limit).map((row) => this.scan(row.id as string)!)
   }
 
