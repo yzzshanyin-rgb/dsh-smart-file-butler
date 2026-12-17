@@ -37,7 +37,14 @@ button, input:not([type="checkbox"]), select {
   background: var(--panel);
 }
 button { cursor: pointer; }
-button:hover:not(:disabled), nav button[aria-current="page"] { background: var(--soft); border-color: var(--accent); }
+button:hover:not(:disabled), nav button[aria-current="page"], button[aria-pressed="true"] { background: var(--soft); border-color: var(--accent); }
+button[aria-pressed="true"] { color: var(--accent); font-weight: 650; box-shadow: inset 0 -2px var(--accent); }
+.card, .toolbar, dialog { overflow-wrap: anywhere; }
+.toolbar > *, .field select, .field input { min-width: 0; max-width: 100%; }
+.impact > strong { display: block; font-size: 1.12rem; color: var(--accent); }
+.impact p { margin: .4rem 0; }
+.impact .metrics { grid-template-columns: repeat(auto-fit, minmax(5.7rem, 1fr)); }
+.impact .metric { padding: .45rem .6rem; }
 button:disabled { cursor: default; opacity: .56; }
 button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
@@ -89,7 +96,10 @@ ul { padding-left: 1.25rem; }
   nav button { width: auto; }
   main { padding-top: 1.1rem; }
 }
-dialog { color: inherit; background: var(--card, Canvas); border: 1px solid var(--border, #8894a6); border-radius: 14px; padding: 22px; max-width: min(680px, 90vw); max-height: 85vh; overflow: auto; }
+dialog { color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; max-width: min(680px, 90vw); max-height: 85vh; overflow: auto; }
+dialog .toolbar { justify-content: flex-end; margin-bottom: 0; }
+dialog .toolbar button:last-child:not(:first-child) { border-color: var(--accent); }
+dialog .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 dialog::backdrop { background: #0f1c3470; }
 dialog summary { cursor: pointer; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }

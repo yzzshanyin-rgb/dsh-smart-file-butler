@@ -27,6 +27,16 @@ async function scan(butler, root, options) {
   return butler.waitForScan(job.id)
 }
 
+async function duplicateReport(butler, scanId) {
+  const { jobId } = butler.startDuplicates('web', scanId)
+  for (let i = 0; i < 300; i++) {
+    const { status } = butler.duplicateStatus('web', jobId)
+    if (!['queued', 'running'].includes(status)) return { jobId, ...butler.duplicatePage('web', jobId, 0, 25) }
+    await setTimeout(10)
+  }
+  assert.fail('查重超时')
+}
+
 test('文件签名优先，未知扩展名保持未分类', () => {
   assert.equal(classify('wrong.jpg', Buffer.from('%PDF-1.7')).mimeType, 'application/pdf')
   assert.equal(classify('sheet.xlsx', Buffer.from('504b0304', 'hex')).category, '表格')
@@ -114,6 +124,11 @@ test('跨进程连接可取消扫描，数量限制会标明结果不完整', as
   assert.equal(partial.status, 'partial')
   assert.equal(partial.limited, true)
   assert.equal(partial.files, 2)
+  const result = await duplicateReport(butler, partial.id)
+  assert.equal(result.scanPartial, true)
+  assert.equal(result.failed, 0)
+  assert.equal(result.totalPaths, 0)
+  assert.equal(result.totalRedundantBytes, 0)
 })
 
 test('预览展示冲突、拒绝路径逃逸，并始终保持原文件状态', async (t) => {
@@ -181,6 +196,29 @@ test('重复文件流式哈希排除同大小不同内容，硬链接不计重�
   assert.equal(updated.failed, 1)
   assert.equal(updated.warnings[0].code, 'SFB_FILE_CHANGED')
   assert.equal(updated.groups[0].redundantBytes, 0)
+  const report = await duplicateReport(butler, finished.id)
+  assert.equal(report.totalPaths, 2)
+  assert.equal(report.totalRedundantBytes, 0)
+  assert.equal(report.failed, 1)
+  assert.equal(report.scanPartial, false)
+})
+
+test('单组多页路径共享完整查重汇总，模型工具契约不变', async (t) => {
+  const { rootPath, butler } = await fixture(t)
+  const root = butler.authorize(rootPath, 6, [], true)
+  for (let i = 0; i < 28; i++) await writeFile(join(rootPath, i + '.txt'), 'abc')
+  const finished = await scan(butler, root)
+  const report = await duplicateReport(butler, finished.id)
+  assert.equal(report.groups[0].paths.length, 25)
+  const rest = butler.duplicatePage('web', report.jobId, 0, 25, report.groups[0].id, 25)
+  assert.equal(rest.groups[0].paths.length, 3)
+  for (const page of [report, rest]) {
+    assert.equal(page.totalPaths, 28)
+    assert.equal(page.totalRedundantBytes, 81)
+  }
+  const tool = toolsFor(butler).find((tool) => tool.name === 'smart_file_duplicates')
+  const { data } = await tool.execute({ scanId: finished.id }, { signal: new AbortController().signal })
+  assert.deepEqual(Object.keys(data).sort(), ['failed', 'groupCount', 'groups', 'warnings'])
 })
 
 test('SQLite 重启后保留目录、索引、规则和有效计划，过期计划不可读取', async (t) => {
@@ -269,6 +307,9 @@ test('范围覆盖所有匹配页、按序号生成并阻止扩张，模型统�
   for (let n = 0; n < 120; n++) await writeFile(join(rootPath, (n < 31 ? '合同' : '其他') + n + '.txt'), 'data')
   const run = await scan(butler, root)
   const search = butler.search(run.id, { name: '合同', extension: '.TXT', offset: 25 })
+  await assert.rejects(butler.createPlan(run.id, { scope: search.scope, extension: 'pdf' }), { code: 'SFB_PLAN_EMPTY' })
+  const equivalent = await butler.createPlan(run.id, { scope: search.scope, extension: '.TXT' })
+  assert.equal(equivalent.operations.length, 31)
   assert.equal(search.total, 31)
   assert.equal(search.files.length, 6)
   const plan = await butler.createPlan(run.id, { scope: search.scope, renameTemplate: 'a{seq}' })
@@ -276,6 +317,8 @@ test('范围覆盖所有匹配页、按序号生成并阻止扩张，模型统�
   assert.equal(plan.operations[0].target, '文档/a001.txt')
   assert.ok(plan.operations.every((op) => op.source.includes('合同')))
   const edited = butler.operations.edit(plan.id, plan.digest, [{ id: plan.operations[0].id, selected: false }])
+  assert.throws(() => butler.operations.edit(plan.id, plan.digest, [{ id: plan.operations[1].id, selected: false }]),
+    { code: 'SFB_PLAN_MISMATCH' })
   const tool = toolsFor(butler).find((tool) => tool.name === 'smart_file_plan_detail')
   const { data } = await tool.execute({ planId: plan.id }, { signal: new AbortController().signal })
   assert.equal(data.moves, 30)
@@ -333,7 +376,10 @@ test('125 组查重分页不重算、会话隔离、取消、过期与权限失�
   assert.throws(() => butler.duplicatePage('b', id, 0, 25), { code: 'SFB_DUPLICATES_EXPIRED' })
   const groups = new Set()
   for (let offset = 0; offset < 125; offset += 25) {
-    for (const group of butler.duplicatePage('a', id, offset, 25).groups) groups.add(group.id)
+    const page = butler.duplicatePage('a', id, offset, 25)
+    assert.equal(page.totalPaths, 250)
+    assert.equal(page.totalRedundantBytes, 10 + 90 * 2 + 25 * 3)
+    for (const group of page.groups) groups.add(group.id)
   }
   assert.equal(groups.size, 125)
   assert.equal(hash.mock.callCount(), 250)

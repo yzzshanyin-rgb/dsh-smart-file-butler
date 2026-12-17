@@ -32,7 +32,8 @@ interface DuplicateJob {
   controller: AbortController
   status: 'queued' | 'running' | 'completed' | 'partial' | 'cancelled' | 'failed'
   progress: { verified: number; candidates: number }
-  result?: DuplicateResult
+  scanPartial: boolean
+  result?: DuplicateResult & { totalPaths: number; totalRedundantBytes: number }
   expires?: number
 }
 
@@ -511,7 +512,8 @@ export class Butler {
       }
     }
     const job: DuplicateJob = { jobId: randomUUID(), owner, rootId: root.id, revision: root.revision, scanId,
-      generation: scan.generation, minSize, status: 'queued', controller: new AbortController(), progress: { verified: 0, candidates: 0 } }
+      generation: scan.generation, scanPartial: scan.status === 'partial', minSize,
+      status: 'queued', controller: new AbortController(), progress: { verified: 0, candidates: 0 } }
     if ([...this.#duplicatesById.values()].filter((job) => !job.expires).length >= 10) throw new ButlerError('SFB_BUSY', '已有查重任务排队。', true)
     this.#duplicatesById.set(job.jobId, job)
     this.#track(this.#runDuplicates(job))
@@ -531,7 +533,12 @@ export class Butler {
       const result = await this.#duplicates(job.scanId, job.minSize, 100_000, false, signal, job.progress)
       signal.throwIfAborted()
       if (!this.#validJob(job)) throw changed()
-      job.result = result
+      let totalPaths = 0, totalRedundantBytes = 0
+      for (const group of result.groups) {
+        totalPaths += group.count
+        totalRedundantBytes += group.redundantBytes
+      }
+      job.result = { ...result, totalPaths, totalRedundantBytes }
       job.status = result.failed ? 'partial' : 'completed'
     } catch {
       job.status = signal.aborted ? 'cancelled' : 'failed'
@@ -557,10 +564,12 @@ export class Butler {
   }
 
   duplicatePage(owner: string, id: string, offset: number, limit: number, groupId?: string, pathOffset = 0) {
-    const { result } = this.#duplicateJob(owner, id)
+    const { result, scanPartial } = this.#duplicateJob(owner, id)
     if (!result) throw new ButlerError('SFB_SCAN_NOT_READY', '查重尚未完成或已取消。')
     const groups = groupId ? result.groups.filter((group) => group.id === groupId) : result.groups.slice(offset, offset + limit)
-    return { groupCount: result.groupCount, failed: result.failed, groups: groups.map(({ paths, ...group }) =>
+    return { groupCount: result.groupCount, failed: result.failed, scanPartial,
+      totalPaths: result.totalPaths, totalRedundantBytes: result.totalRedundantBytes,
+      groups: groups.map(({ paths, ...group }) =>
       ({ ...group, paths: paths.slice(pathOffset, pathOffset + 25) })) }
   }
 
@@ -853,6 +862,11 @@ export class Butler {
       this.#store.addPlan(result)
     })
     return result
+  }
+
+  planDetail(id: string) {
+    const plan = this.plan(id)
+    return { ...plan, batchId: this.#store.planForBatch(id)?.id }
   }
 
   plan(id: string, model = false) {

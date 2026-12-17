@@ -15,7 +15,7 @@ const manifest = JSON.parse(await readFile(new URL('../package.json', import.met
 const version = spawnSync(dsh, ['--version'], { encoding: 'utf8' })
 assert.equal(version.status, 0, version.error?.message || version.stderr)
 const hostVersion = version.stdout.trim()
-const supported = ['0.2.2-rc.5', '0.3.0-rc.2']
+const supported = ['0.2.2-rc.5', '0.3.0-rc.2', '0.3.0-rc.3']
 assert.deepEqual(manifest.engines.dsh.split(' || '), supported)
 assert.ok(supported.includes(hostVersion), '未验证的 DSH 版本 ' + hostVersion)
 const fixture = await mkdtemp(join(resolvedPath, '.sfb-test-host-'))

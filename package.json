@@ -1,6 +1,6 @@
 {
   "name": "dsh-smart-file-butler",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "DeepSeek Harness 智能本地文件管家，支持扫描、查重、整理预览和确认后执行。",
   "type": "module",
   "main": "./dist/index.js",
@@ -16,7 +16,7 @@
   ],
   "engines": {
     "node": ">=22.13.0",
-    "dsh": "0.2.2-rc.5 || 0.3.0-rc.2"
+    "dsh": "0.2.2-rc.5 || 0.3.0-rc.2 || 0.3.0-rc.3"
   },
   "dsh": {
     "bundle": {

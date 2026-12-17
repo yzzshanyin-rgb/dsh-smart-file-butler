@@ -312,7 +312,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
         renameTemplate: optional(args.renameTemplate),
       }, false, signal))
     }
-    case 'plan-detail': return planPage(butler.plan(uid(args.planId)))
+    case 'plan-detail': return planPage(butler.planDetail(uid(args.planId)))
     case 'plan-edit': return planPage(butler.operations.edit(uid(args.planId), string(args.digest, 64), edits(args.edits)))
     case 'plan-discard': return butler.operations.discard(uid(args.planId), string(args.digest, 64))
     case 'plan-select': return planPage(butler.operations.selectAll(uid(args.planId), string(args.digest, 64), boolean(args.selected)))
