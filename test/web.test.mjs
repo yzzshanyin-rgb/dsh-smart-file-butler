@@ -2,8 +2,14 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { registerWeb, webPath } from '../dist/web.js'
+
+test('engines.dsh 允许 0.2.2-rc.5 及 0.3.0-rc.2 起的所有 0.x 小版本升级', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.engines.dsh, '0.2.2-rc.5 || >=0.3.0-rc.2 <1.0.0-0')
+})
 
 test('Web 绑定当前 DSH 登录，拒绝伪造端口及失效会话', async (t) => {
   const routes = new Map()

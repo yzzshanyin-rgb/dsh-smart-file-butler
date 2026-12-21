@@ -15,9 +15,8 @@ const manifest = JSON.parse(await readFile(new URL('../package.json', import.met
 const version = spawnSync(dsh, ['--version'], { encoding: 'utf8' })
 assert.equal(version.status, 0, version.error?.message || version.stderr)
 const hostVersion = version.stdout.trim()
-const supported = ['0.2.2-rc.5', '0.3.0-rc.2', '0.3.0-rc.3']
-assert.deepEqual(manifest.engines.dsh.split(' || '), supported)
-assert.ok(supported.includes(hostVersion), '未验证的 DSH 版本 ' + hostVersion)
+assert.equal(manifest.engines.dsh, '0.2.2-rc.5 || >=0.3.0-rc.2 <1.0.0-0')
+assert.ok(supportsDshVersion(hostVersion), '未验证的 DSH 版本 ' + hostVersion)
 const fixture = await mkdtemp(join(resolvedPath, '.sfb-test-host-'))
 const stateDir = join(fixture, 'state')
 const input = join(fixture, 'files')
@@ -123,4 +122,17 @@ async function waitForReport(host, path) {
     }
     await setTimeout(100)
   }
+}
+
+function supportsDshVersion(version) {
+  if (version === '0.2.2-rc.5') return true
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u.exec(version)
+  if (!match) return false
+  const [, major, minor, patch, prerelease] = match
+  if (Number(major) !== 0 || Number(minor) < 3) return false
+  if (Number(minor) === 3 && Number(patch) === 0 && prerelease) {
+    const rc = /^rc\.(\d+)$/u.exec(prerelease)
+    return Boolean(rc && Number(rc[1]) >= 2)
+  }
+  return true
 }
