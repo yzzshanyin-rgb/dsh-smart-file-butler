@@ -67,6 +67,17 @@ function toolbar(...items) {
   return add(el('div', '', 'toolbar'), ...items)
 }
 
+function segmented(items) {
+  const group = el('div', '', 'segmented')
+  group.setAttribute('role', 'group')
+  for (const [label, active, task] of items) {
+    const control = button(label, task)
+    control.setAttribute('aria-pressed', String(Boolean(active)))
+    group.append(control)
+  }
+  return group
+}
+
 function button(label, task, style, disabled = false) {
   const control = el('button', label, style)
   control.type = 'button'
@@ -441,7 +452,7 @@ async function searchPanel(content, scan, search) {
   const values = () => Object.fromEntries(Object.entries(controls).filter(([, c]) => c.value !== '').map(([k, c]) => [k, c.value]))
   const submit = el('button', '查找', 'primary')
   submit.type = 'submit'
-  const form = add(el('form', '', 'toolbar'), ...Object.entries(controls).map(([key, c]) => field(filterLabels[key], c)),
+  const form = add(el('form', '', 'toolbar filter-form'), ...Object.entries(controls).map(([key, c]) => field(filterLabels[key], c)),
     submit, button('清除筛选', () => render({})))
   form.addEventListener('submit', (event) => {
     event.preventDefault()
@@ -466,7 +477,7 @@ async function searchPanel(content, scan, search) {
       const query = { ...applied }
       for (const key of keys) delete query[key]
       return render(pressed ? query : { ...query, ...next })
-    })
+    }, 'pill')
     control.setAttribute('aria-pressed', String(pressed))
     shortcuts.push(control)
     return control
@@ -476,7 +487,7 @@ async function searchPanel(content, scan, search) {
       const query = { ...applied }
       delete query[key]
       return render(query)
-    })
+    }, 'chip')
     control.setAttribute('aria-label', `移除${filterLabels[key]} ${value}`)
     shortcuts.push(control)
     return control
@@ -805,8 +816,11 @@ async function planView() {
   const approval = button(plan.undoBatchId ? '确认撤销' : '确认执行', approve, 'primary', !plan.operationCount)
   container.append(section(plan.undoBatchId ? '撤销预览' : '操作预览',
     impact(plan, scan), unsaved,
-    toolbar(button('全部', () => changeView('all')), button('只看冲突', () => changeView('conflicts')),
-      button('只看已选', () => changeView('selected')), button('下一处冲突', () => changeView('conflicts', plan.nextConflictOffset), '', plan.nextConflictOffset == null)),
+    toolbar(segmented([
+      ['全部', state.planView === 'all', () => changeView('all')],
+      ['只看冲突', state.planView === 'conflicts', () => changeView('conflicts')],
+      ['只看已选', state.planView === 'selected', () => changeView('selected')],
+    ]), button('下一处冲突', () => changeView('conflicts', plan.nextConflictOffset), '', plan.nextConflictOffset == null)),
     capability.canExecute ? null : el('p', capabilityMessage(capability), 'muted'),
     toolbar(
       button('全选可用项', async () => {
@@ -951,8 +965,10 @@ async function recoveryView() {
   if (database.degraded) return backups
   const batches = await api('recovery', { offset: state.offset, limit: pageSize + 1, processed: state.processed })
   return add(el('div'), section('中断与待核实批次',
-    toolbar(button('待处理', () => { state.processed = false; return page(0) }),
-      button('已处理', () => { state.processed = true; return page(0) })),
+    toolbar(segmented([
+      ['待处理', !state.processed, () => { state.processed = false; return page(0) }],
+      ['已处理', Boolean(state.processed), () => { state.processed = true; return page(0) }],
+    ])),
     batches.length ? table(['日期', '目录', '状态', '成功 / 未执行 / 待核实', ''], batches.slice(0, pageSize).map((batch) =>
       [date(batch.startedAt), batch.rootPath, `${pretty(batch.status)} · ${batch.items} 项${batch.interrupted ? '（曾中断）' : ''}`,
         `${batch.successCount} / ${batch.skippedCount} / ${batch.recoveryCount}`,

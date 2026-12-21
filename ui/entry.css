@@ -3,16 +3,53 @@
   inset-inline-end: 1rem;
   inset-block-start: 3.5rem;
   z-index: 10;
-  padding: .3rem .65rem;
-  border: 1px solid #36845c;
-  border-radius: .5rem;
-  color: #fff;
-  background: #226649;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
+  padding: .35rem .85rem;
+  border: 0.5px solid rgba(0, 98, 206, 0.45);
+  border-radius: 999px;
+  color: #ffffff;
+  background: rgba(0, 98, 206, 0.92);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 16px rgba(0, 0, 0, 0.14);
   text-decoration: none;
-  font: 500 .8rem/1.5 system-ui, sans-serif;
+  font: 600 .8125rem/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+  transition: transform .15s ease-out, background-color .15s ease-out;
 }
-.sfb-dsh-entry:hover, .sfb-dsh-entry:focus-visible {
-  background: #154c32;
-  outline: 2px solid #93d1a9;
+.sfb-dsh-entry:hover {
+  background: #0052ad;
+}
+.sfb-dsh-entry:active {
+  transform: scale(0.97);
+}
+.sfb-dsh-entry:focus-visible {
+  outline: 3px solid #007aff;
   outline-offset: 2px;
+}
+@media (prefers-color-scheme: dark) {
+  .sfb-dsh-entry {
+    border-color: rgba(255, 255, 255, 0.18);
+    background: rgba(0, 98, 206, 0.92);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 6px 20px rgba(0, 0, 0, 0.42);
+  }
+  .sfb-dsh-entry:hover {
+    background: #0052ad;
+  }
+  .sfb-dsh-entry:focus-visible {
+    outline-color: #0a84ff;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .sfb-dsh-entry {
+    background: #0071ec;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sfb-dsh-entry {
+    transition: none;
+  }
 }
