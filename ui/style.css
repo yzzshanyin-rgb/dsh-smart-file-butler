@@ -644,6 +644,13 @@ dialog .toolbar button:last-child:not(:first-child) {
 dialog .toolbar button:last-child:not(:first-child):hover:not(:disabled) {
   background: #0062ce;
 }
+dialog .toolbar button.danger:last-child:not(:first-child) {
+  background: var(--red-fill);
+  color: #ffffff;
+}
+dialog .toolbar button.danger:last-child:not(:first-child):hover:not(:disabled) {
+  background: #b80012;
+}
 dialog .metrics {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
@@ -746,5 +753,150 @@ dialog summary { cursor: pointer; }
   :root {
     --label-2: rgba(235, 235, 245, 0.85);
     --separator: rgba(235, 235, 245, 0.42);
+  }
+}
+
+/* v1.1.0 controls: size units, sort picker, presets, variable chips, badges, TTL */
+.size-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.size-group select {
+  width: auto;
+  min-width: 4.5rem;
+}
+
+.sort-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+  font-size: 0.8125rem;
+  color: var(--label-2);
+  white-space: nowrap;
+}
+.sort-picker select {
+  color: var(--label);
+  font-weight: 500;
+}
+
+.preset-row,
+.var-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-block: var(--space-2);
+}
+
+button.var-chip {
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  background: var(--fill-2);
+  color: var(--accent-text);
+}
+
+.sample-preview {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--fill-2);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.template-guide {
+  margin-block: var(--space-2);
+  font-size: 0.875rem;
+}
+
+.ttl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  margin-bottom: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--fill-2);
+  color: var(--label-2);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ttl-badge--warn {
+  background: var(--red-soft);
+  color: var(--red-text);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge--move,
+.badge--rename {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.badge--skip {
+  background: var(--fill-2);
+  color: var(--label-2);
+}
+.badge--conflict {
+  background: var(--red-soft);
+  color: var(--red-text);
+}
+
+.target-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.target-row input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 8rem;
+}
+button.row-reset {
+  min-height: 30px;
+  padding: 2px 10px;
+  font-size: 0.75rem;
+  flex-shrink: 0;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+button.row-reset[hidden] {
+  display: none;
+}
+
+.size-cell {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--label-2);
+}
+.status-cell {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+.conflict-code {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+
+@media (max-width: 899px) {
+  .sort-picker {
+    margin-inline-start: 0;
+  }
+  button.var-chip,
+  button.row-reset {
+    min-height: 36px;
   }
 }

@@ -6,7 +6,7 @@ import { classify, contentClassification, matches, validateRules } from './class
 import { fingerprint, Guard, identity } from './guard.js'
 import { Operations } from './operations.js'
 import { changed, digest, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
-import type { Filters } from './scope.js'
+import type { Filters, SearchSort } from './scope.js'
 import { planFor } from './plans.js'
 import { Store } from './store.js'
 import { checkBackup, listBackups, stateDirectory } from './state.js'
@@ -817,14 +817,24 @@ export class Butler {
     }
   }
 
-  search(id: string, query: Filters & { offset?: number; limit?: number }, model = false) {
+  searchFacets(id: string) {
+    return this.#store.transaction(() => {
+      this.#readyScan(id, false)
+      return {
+        topExtensions: this.#store.topExtensions(id, 8),
+        directories: this.#store.directories(id, 200),
+      }
+    }, true)
+  }
+
+  search(id: string, query: Filters & { offset?: number; limit?: number; sort?: SearchSort }, model = false) {
     return this.#store.transaction(() => {
       const { root, scan } = this.#readyScan(id, model)
       const filter = filters(query)
       const version = this.#store.visibility(model)
       const offset = query.offset ?? 0, limit = query.limit ?? 25
       if (!model) {
-        const result = this.#store.query(id, filter, offset, limit)
+        const result = this.#store.query(id, filter, offset, limit, query.sort ?? 'path_asc')
         return { ...result, scope: makeScope(root, scan, false, version, filter, result.total) }
       }
       const files = this.#visibleFiles(id, root, true).filter((file) => matchesFilter(file, filter))

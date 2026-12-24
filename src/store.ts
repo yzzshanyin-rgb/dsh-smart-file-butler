@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { summarizePlan } from './plans.js'
-import type { Filters } from './scope.js'
+import type { Filters, SearchSort } from './scope.js'
 import { changed, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
 import { closeSync, constants, openSync, statfsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -757,10 +757,30 @@ export class Store {
     return { where: clauses.join(' AND '), args }
   }
 
-  query(id: string, query: Filters, offset: number, limit: number) {
+  topExtensions(id: string, limit = 8): Array<{ extension: string; count: number }> {
+    return this.#db.prepare(`SELECT extension, count(*) AS n FROM entries
+      WHERE scan_id=? AND kind='file' AND extension<>'' GROUP BY extension
+      ORDER BY n DESC, extension ASC LIMIT ?`).all(id, limit)
+      .map((row) => ({ extension: String(row.extension), count: Number(row.n) }))
+  }
+
+  directories(id: string, limit = 200): string[] {
+    return this.#db.prepare(`SELECT relative_path FROM entries
+      WHERE scan_id=? AND kind='directory' ORDER BY relative_path COLLATE BINARY LIMIT ?`)
+      .all(id, limit).map((row) => String(row.relative_path))
+  }
+
+  query(id: string, query: Filters, offset: number, limit: number, sort: SearchSort = 'path_asc') {
+    const orderBy: Record<SearchSort, string> = {
+      path_asc: 'relative_path COLLATE BINARY',
+      size_desc: 'size DESC, relative_path COLLATE BINARY',
+      size_asc: 'size ASC, relative_path COLLATE BINARY',
+      mtime_desc: 'modified_at DESC, relative_path COLLATE BINARY',
+      mtime_asc: 'modified_at ASC, relative_path COLLATE BINARY',
+    }
     const { where, args } = this.#predicate(id, query)
     const total = Number(this.#db.prepare(`SELECT count(*) AS n FROM entries WHERE ${where}`).get(...args)?.n)
-    const files = limit > 0 ? this.#db.prepare(`SELECT data FROM entries WHERE ${where} ORDER BY relative_path COLLATE BINARY LIMIT ? OFFSET ?`)
+    const files = limit > 0 ? this.#db.prepare(`SELECT data FROM entries WHERE ${where} ORDER BY ${orderBy[sort]} LIMIT ? OFFSET ?`)
       .all(...args, limit, offset).map((row) => decode<FileRecord>(row.data)!) : []
     return { total, files }
   }

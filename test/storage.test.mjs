@@ -157,6 +157,8 @@ test('v4 索引按字面、目录段和时间筛选，不允许追加或清理�
     await mkdir(join(input, name))
     await writeFile(join(input, name, 'Ab%_.txt'), 'abc')
   }
+  await writeFile(join(input, 'big.pdf'), Buffer.alloc(1024))
+  await writeFile(join(input, 'small.pdf'), 'a')
   const scan = await butler.waitForScan(butler.startScan(root.id).id)
   const filter = { name: 'B%_', directory: '文档', minSize: 3, maxSize: 3 }
   const { files } = butler.search(scan.id, filter)
@@ -164,6 +166,16 @@ test('v4 索引按字面、目录段和时间筛选，不允许追加或清理�
   const time = files[0].modifiedAt
   assert.equal(butler.search(scan.id, { ...filter, modifiedAfter: time, modifiedBefore: time, offset: 40 }).total, 1)
   assert.equal(butler.search(scan.id, { ...filter, modifiedBefore: time - 1 }).total, 0)
+  const byPath = butler.search(scan.id, {})
+  const bySizeDesc = butler.search(scan.id, { sort: 'size_desc' })
+  const bySizeAsc = butler.search(scan.id, { sort: 'size_asc' })
+  assert.equal(bySizeDesc.files[0].name, 'big.pdf')
+  assert.equal(bySizeAsc.files[0].name, 'small.pdf')
+  assert.equal(bySizeDesc.scope.scopeDigest, byPath.scope.scopeDigest)
+  assert.equal(bySizeAsc.scope.scopeDigest, byPath.scope.scopeDigest)
+  const facets = butler.searchFacets(scan.id)
+  assert.deepEqual(facets.directories, ['文档', '文档2'])
+  assert.equal(facets.topExtensions[0].count, 2)
   const generation = scan.generation
   assert.throws(() => store.saveProgress({ ...scan }, []), { code: 'SFB_SCOPE_CHANGED' })
   const plan = await butler.createPlan(scan.id)

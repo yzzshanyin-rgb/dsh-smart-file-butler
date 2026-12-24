@@ -3,6 +3,9 @@ import { parts } from './guard.js'
 import { ButlerError } from './types.js'
 import type { FileRecord, Root, Scan, Rule } from './types.js'
 
+export const SEARCH_SORTS = ['path_asc', 'size_desc', 'size_asc', 'mtime_desc', 'mtime_asc'] as const
+export type SearchSort = typeof SEARCH_SORTS[number]
+
 export interface Filters {
   name?: string
   extension?: string

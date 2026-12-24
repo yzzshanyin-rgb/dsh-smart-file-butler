@@ -4,7 +4,7 @@ const notice = document.querySelector('#notice')
 const problem = document.querySelector('#problem')
 const nonce = document.querySelector('meta[name=sfb-nonce]').content
 const pageSize = 25
-const state = { view: 'overview', roots: [], root: null, scan: null, plan: null, batch: null, offset: 0 }
+const state = { view: 'overview', roots: [], root: null, scan: null, plan: null, batch: null, offset: 0, searchSort: 'path_asc' }
 const statuses = {
   pending: '等待中', running: '进行中', completed: '已完成', partial: '部分完成', failed: '失败',
   queued: '排队中', cancelled: '已取消', skipped: '跳过', succeeded: '成功', undone: '已撤销',
@@ -156,8 +156,8 @@ function choose(title, content, actions, focus = document.activeElement) {
   dialog.setAttribute('aria-labelledby', heading.id)
   const controls = toolbar()
   return new Promise((resolve) => {
-    for (const [key, name] of actions) {
-      const option = button(name, () => dialog.close(key))
+    for (const [key, name, style = ''] of actions) {
+      const option = button(name, () => dialog.close(key), style)
       option.autofocus = !controls.childElementCount
       controls.append(option)
     }
@@ -170,6 +170,11 @@ function choose(title, content, actions, focus = document.activeElement) {
     }
     dialog.showModal()
   })
+}
+
+async function confirmDialog(title, message, confirmLabel, style = 'primary', cancelLabel = '取消', focus = document.activeElement) {
+  const answer = await choose(title, el('p', message), [['cancel', cancelLabel], ['ok', confirmLabel, style]], focus)
+  return answer === 'ok'
 }
 
 async function settleDraft() {
@@ -263,6 +268,7 @@ async function overview() {
 function selectScan(id) {
   state.scan = id
   state.search = state.pendingFilters = null
+  state.searchSort = 'path_asc'
 }
 
 function currentRequest() {
@@ -398,7 +404,70 @@ async function scans(forDuplicates = false, search = state.search) {
 }
 
 const filterLabels = { name: '文件名', extension: '扩展名', directory: '目录', category: '分类',
-  minSize: '最小字节数', maxSize: '最大字节数', after: '修改日期自', before: '修改日期至' }
+  minSize: '最小大小', maxSize: '最大大小', after: '修改日期自', before: '修改日期至' }
+
+const sizeUnits = [
+  ['1', 'B'],
+  ['1024', 'KiB'],
+  ['1048576', 'MiB'],
+  ['1073741824', 'GiB'],
+]
+
+function splitSizeBytes(raw) {
+  if (raw == null || raw === '') return { amount: '', unit: '1048576' }
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return { amount: String(raw), unit: '1' }
+  if (n === 0) return { amount: '0', unit: '1' }
+  for (const [factor] of [...sizeUnits].reverse()) {
+    const f = Number(factor)
+    if (f > 1 && n % f === 0) return { amount: String(n / f), unit: factor }
+  }
+  return { amount: String(n), unit: '1' }
+}
+
+function formatSizeFilter(raw) {
+  const { amount, unit } = splitSizeBytes(raw)
+  const label = sizeUnits.find(([f]) => f === unit)?.[1] ?? 'B'
+  return `${amount} ${label}`
+}
+
+function formatChipValue(key, value) {
+  if (key === 'minSize' || key === 'maxSize') return formatSizeFilter(value)
+  return value
+}
+
+function sizeField(label, initialBytes) {
+  const initial = splitSizeBytes(initialBytes)
+  const amount = input('number', initial.amount)
+  amount.min = '0'
+  amount.step = 'any'
+  amount.setAttribute('aria-label', label)
+  const unit = select(sizeUnits, initial.unit)
+  unit.setAttribute('aria-label', `${label}单位`)
+  const wrap = add(el('div', '', 'field'), el('span', label), add(el('div', '', 'size-group'), amount, unit))
+  const getBytes = () => {
+    if (amount.value === '') return ''
+    const n = Number(amount.value) * Number(unit.value)
+    return Number.isFinite(n) && n >= 0 ? String(Math.round(n)) : amount.value
+  }
+  const isValid = () => amount.value === '' || (amount.validity.valid && Number.isFinite(Number(amount.value)) && Number(amount.value) >= 0)
+  return { wrap, amount, unit, getBytes, isValid }
+}
+
+function dateDaysAgo(days) {
+  const d = new Date()
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() - days)
+  return datetimeInput(d.getTime()).slice(0, 10)
+}
+
+const searchSortOptions = [
+  ['path_asc', '路径 A → Z'],
+  ['size_desc', '大小从大到小'],
+  ['size_asc', '大小从小到大'],
+  ['mtime_desc', '最近修改优先'],
+  ['mtime_asc', '最早修改优先'],
+]
 
 function filterQuery(values) {
   const { after, before, ...query } = values
@@ -440,20 +509,58 @@ async function searchPanel(content, scan, search) {
   const applied = search ?? {}
   const initial = pending?.values ?? applied
   const counts = scan.counts ?? {}
+  const topExtensions = scan.topExtensions ?? []
+  const directories = scan.directories ?? []
   const categories = new Set(Object.keys(counts))
   if (initial.category) categories.add(initial.category)
-  const controls = {
-    name: input('text', initial.name, '文件名关键字'), extension: input('text', initial.extension, '例如 pdf'),
-    directory: input('text', initial.directory, '例如 工作/文档'),
-    category: select([['', '不限'], ...Array.from(categories, (key) => [key, key])], initial.category),
-    minSize: input('number', initial.minSize), maxSize: input('number', initial.maxSize),
-    after: input('date', initial.after), before: input('date', initial.before),
+  const dirInput = input('text', initial.directory, '例如 工作/文档')
+  let dirList = null
+  if (directories.length) {
+    const listId = 'sfb-dirs-' + scan.id
+    dirInput.setAttribute('list', listId)
+    dirList = add(el('datalist'), ...directories.map((dir) => {
+      const option = el('option')
+      option.value = dir
+      return option
+    }))
+    dirList.id = listId
   }
-  const values = () => Object.fromEntries(Object.entries(controls).filter(([, c]) => c.value !== '').map(([k, c]) => [k, c.value]))
+  const minSizeField = sizeField('最小大小', initial.minSize)
+  const maxSizeField = sizeField('最大大小', initial.maxSize)
+  const controls = {
+    name: input('text', initial.name, '文件名关键字'),
+    extension: input('text', initial.extension, '例如 pdf'),
+    directory: dirInput,
+    category: select([['', '不限'], ...Array.from(categories, (key) => [key, key])], initial.category),
+    minSize: minSizeField.amount,
+    maxSize: maxSizeField.amount,
+    after: input('date', initial.after),
+    before: input('date', initial.before),
+  }
+  const values = () => {
+    const out = {}
+    for (const [key, control] of Object.entries(controls)) {
+      if (key === 'minSize') { const v = minSizeField.getBytes(); if (v !== '') out.minSize = v }
+      else if (key === 'maxSize') { const v = maxSizeField.getBytes(); if (v !== '') out.maxSize = v }
+      else if (control.value !== '') out[key] = control.value
+    }
+    return out
+  }
   const submit = el('button', '查找', 'primary')
   submit.type = 'submit'
-  const form = add(el('form', '', 'toolbar filter-form'), ...Object.entries(controls).map(([key, c]) => field(filterLabels[key], c)),
-    submit, button('清除筛选', () => render({})))
+  const form = add(el('form', '', 'toolbar filter-form'),
+    field(filterLabels.name, controls.name),
+    field(filterLabels.extension, controls.extension),
+    field(filterLabels.directory, controls.directory),
+    field(filterLabels.category, controls.category),
+    minSizeField.wrap,
+    maxSizeField.wrap,
+    field(filterLabels.after, controls.after),
+    field(filterLabels.before, controls.before),
+    submit,
+    button('清除筛选', () => render({})),
+    dirList,
+  )
   form.addEventListener('submit', (event) => {
     event.preventDefault()
     if (event.isTrusted) render(values()).catch(showError)
@@ -464,7 +571,7 @@ async function searchPanel(content, scan, search) {
     return content
   }
   const offset = search === state.search ? state.offset : 0
-  const result = await api('search', { scanId: scan.id, ...filterQuery(applied), offset, limit: pageSize })
+  const result = await api('search', { scanId: scan.id, ...filterQuery(applied), sort: state.searchSort, offset, limit: pageSize })
   if (!active()) return content
   state.offset = offset
   state.search = search
@@ -483,20 +590,29 @@ async function searchPanel(content, scan, search) {
     return control
   }
   const chips = Object.entries(applied).map(([key, value]) => {
-    const control = button(`${filterLabels[key]} ${value} ×`, () => {
+    const text = formatChipValue(key, value)
+    const control = button(`${filterLabels[key]} ${text} ×`, () => {
       const query = { ...applied }
       delete query[key]
       return render(query)
     }, 'chip')
-    control.setAttribute('aria-label', `移除${filterLabels[key]} ${value}`)
+    control.setAttribute('aria-label', `移除${filterLabels[key]} ${text}`)
     shortcuts.push(control)
     return control
   })
+  const thirtyDaysAgo = dateDaysAgo(30)
+  const sortPicker = select(searchSortOptions, state.searchSort)
+  sortPicker.setAttribute('aria-label', '排序方式')
+  sortPicker.addEventListener('change', () => {
+    state.searchSort = sortPicker.value
+    state.offset = 0
+    render(applied).catch(showError)
+  })
   const generate = async (all) => {
     const valid = currentRequest()
-    if (all && !confirm(`将范围从 ${result.total} 个匹配文件扩大到本次扫描的全部 ${scan.files} 个文件？`)) return
+    if (all && !await confirmDialog('扩大预览范围', `将范围从 ${result.total} 个匹配文件扩大到本次扫描的全部 ${scan.files} 个文件？`, `改用全部 ${scan.files} 个文件`, 'primary')) return
     const scope = all ? (await api('search', { scanId: scan.id, limit: 0 })).scope : result.scope
-    if (!valid() || !confirmCoverage(scan)) return
+    if (!valid() || !await confirmCoverage(scan)) return
     const plan = await api('plan', { scanId: scan.id, scope, confirmPartial: scan.status === 'partial' })
     if (valid()) await view('plan', plan.id)
   }
@@ -505,19 +621,41 @@ async function searchPanel(content, scan, search) {
   const expand = button(`改用全部 ${scan.files} 个文件`, () => generate(true), '', !scan.files)
   const hint = el('span', '', 'muted')
   hint.setAttribute('role', 'status')
-  form.addEventListener('input', () => {
+  const checkDirty = () => {
     const current = values()
-    const dirty = Object.keys(controls).some((key) => current[key] !== applied[key] || !controls[key].validity.valid)
+    const dirty = Object.keys(controls).some((key) => current[key] !== applied[key] || !controls[key].validity.valid) ||
+      !minSizeField.isValid() || !maxSizeField.isValid()
     preview.disabled = dirty || !result.total
     expand.disabled = dirty || !scan.files
     for (const control of shortcuts) control.disabled = dirty
     hint.textContent = dirty ? '请先应用筛选' : ''
-  })
-  content.append(section('扫描时分类', toolbar(
-    ...Object.entries(counts).map(([category, count]) => quick(`${category} · ${count}`, ['category'], { category })),
-    quick('大文件 ≥ 100 MiB', ['minSize', 'maxSize'], { minSize: '104857600' }),
-    quick('空文件', ['minSize', 'maxSize'], { maxSize: '0' }))),
-    form, toolbar(el('strong', `匹配 ${result.total} / ${scan.files}`), ...chips, hint), toolbar(preview, filtered && expand))
+  }
+  form.addEventListener('input', checkDirty)
+  form.addEventListener('change', checkDirty)
+  const facetSection = section('扫描时分类',
+    toolbar(
+      ...Object.entries(counts).map(([category, count]) => quick(`${category} · ${count}`, ['category'], { category })),
+      quick('大文件 ≥ 10 MiB', ['minSize', 'maxSize'], { minSize: '10485760' }),
+      quick('大文件 ≥ 100 MiB', ['minSize', 'maxSize'], { minSize: '104857600' }),
+      quick('空文件', ['minSize', 'maxSize'], { maxSize: '0' }),
+      quick('30 天前', ['after', 'before'], { before: thirtyDaysAgo }),
+    ),
+    topExtensions.length ? toolbar(
+      el('small', '常见类型', 'muted'),
+      ...topExtensions.map(({ extension, count }) => quick(`.${extension} · ${count}`, ['extension'], { extension })),
+    ) : null,
+  )
+  content.append(
+    facetSection,
+    form,
+    toolbar(
+      el('strong', `匹配 ${result.total} / ${scan.files}`),
+      ...chips,
+      hint,
+      add(el('label', '', 'sort-picker'), el('span', '排序'), sortPicker),
+    ),
+    toolbar(preview, filtered && expand),
+  )
   if (!result.total) {
     content.append(!scan.files ? section('本次扫描未读取到文件', button('重新扫描文件', startScan)) :
       section('没有符合条件的文件', el('p', '请调整条件或使用上方的「清除筛选」。')))
@@ -528,8 +666,8 @@ async function searchPanel(content, scan, search) {
   return content
 }
 
-function confirmCoverage(scan) {
-  return scan.status !== 'partial' || confirm('本次扫描不完整，是否只预览已读取的文件？')
+async function confirmCoverage(scan) {
+  return scan.status !== 'partial' || await confirmDialog('部分扫描确认', '本次扫描不完整，是否只预览已读取的文件？', '继续预览已读取文件', 'primary')
 }
 
 const aiLabels = { extension: '扩展名', size: '大小', modifiedAt: '修改时间', title: '标题', excerpt: '正文片段',
@@ -563,10 +701,67 @@ function sourceLabel(plan, scan) {
   const scope = plan.scope
   if (!scope) return '未记录范围，请重新查找'
   const { values, loss } = restoreFilters(plan)
-  const conditions = Object.entries(values).map(([k, v]) => `${filterLabels[k]} ${v}`)
+  const conditions = Object.entries(values).map(([k, v]) => `${filterLabels[k]} ${formatChipValue(k, v)}`)
   if (loss) conditions.push('含不可直接还原的条件')
   const origin = scope.channel === 'model' ? '模型预览' : scope.kind === 'filtered' ? '搜索匹配' : '本次扫描'
   return [date(scan?.startedAt), `${origin} ${scope.count} / ${scan?.files ?? '—'}`, ...conditions].join(' · ')
+}
+
+const conflictLabels = {
+  SFB_TARGET_EXISTS: ['目标已存在', '可修改目标名或取消勾选'],
+  SFB_HARDLINK_READ_ONLY: ['硬链接只读', '硬链接暂不支持移动，已保留'],
+  SFB_RULE_CONFLICT: ['规则冲突', '同优先级规则动作不一致，请调整优先级'],
+  SFB_FILE_CHANGED: ['源文件已变', '请重新扫描后再生成预览'],
+  SFB_PARENT_CHANGED: ['父目录变化', '请核对目标父目录名称或大小写'],
+  SFB_INVALID_TARGET: ['名称过长', '请缩短目标路径或模板固定文本'],
+  SFB_PATH_ESCAPE: ['路径受限', '目标位于排除范围或目录外'],
+  SFB_CAPTURE_DATE_UNAVAILABLE: ['无拍摄日期', '可切换日期来源或取消勾选'],
+  SFB_DOCUMENT_DATE_UNAVAILABLE: ['无文档日期', '可切换日期来源或取消勾选'],
+  SFB_TITLE_UNAVAILABLE: ['未提取标题', '请移除 {title} 变量或手动命名'],
+}
+
+function operationBadge(item) {
+  if (item.conflict) {
+    const [label] = conflictLabels[item.conflict] ?? ['需核对']
+    const badge = el('span', label, 'badge badge--conflict')
+    badge.title = item.conflict
+    return badge
+  }
+  const style = item.type === 'MOVE' ? 'badge--move' : item.type === 'RENAME' ? 'badge--rename' : 'badge--skip'
+  return el('span', pretty(item.type), `badge ${style}`)
+}
+
+function samplePreviewText(sampleSource, mode, dirTemplate, nameTemplate) {
+  const raw = sampleSource || '合同.pdf'
+  const slash = raw.lastIndexOf('/')
+  const origDir = slash < 0 ? '' : raw.slice(0, slash)
+  const fileName = slash < 0 ? raw : raw.slice(slash + 1)
+  const dot = fileName.lastIndexOf('.')
+  const base = dot > 0 ? fileName.slice(0, dot) : fileName
+  const ext = dot > 0 ? fileName.slice(dot + 1) : ''
+  const today = dateDaysAgo(0)
+  const vars = {
+    name: base, ext, date: today, year: today.slice(0, 4), month: today.slice(5, 7),
+    category: '文档', seq: '001', title: base,
+  }
+  const fill = (tpl) => tpl.replace(/\{([a-z]+)\}/gu, (m, k) => vars[k] ?? m)
+  let dir = dirTemplate ? fill(dirTemplate) : (mode === 'rename' ? origDir : '文档')
+  let outName = fileName
+  if (nameTemplate) {
+    outName = fill(nameTemplate)
+    if (!nameTemplate.includes('{ext}') && ext && !outName.toLowerCase().endsWith('.' + ext.toLowerCase())) outName += '.' + ext
+  }
+  return `示例：${raw} → ${dir ? dir + '/' : ''}${outName}（仅供参考，冲突与标题截断以生成结果为准）`
+}
+
+function insertAtCursor(fieldEl, token) {
+  const start = fieldEl.selectionStart ?? fieldEl.value.length
+  const end = fieldEl.selectionEnd ?? fieldEl.value.length
+  fieldEl.value = fieldEl.value.slice(0, start) + token + fieldEl.value.slice(end)
+  fieldEl.focus()
+  const next = start + token.length
+  fieldEl.setSelectionRange(next, next)
+  fieldEl.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
 function impact(plan, scan) {
@@ -590,7 +785,7 @@ async function reselect(plan) {
   await render()
 }
 
-function generator(scan, plan) {
+function generator(scan, plan, sampleSource) {
   const options = plan?.options ?? {}
   const modes = select([['category', '按分类整理'], ['rename', '在原目录重命名'], ['combined', '分类并重命名']], options.mode)
   const dates = select([['modified', '文件修改时间（UTC）'], ['capture', '图片拍摄日期'], ['document', '文档标题日期']], options.dateSource)
@@ -600,10 +795,33 @@ function generator(scan, plan) {
   const template = input('text', options.renameTemplate, '{date}_{seq}')
   const extension = input('text', options.extension ?? plan?.scope.filters.extension, '全部类型')
   extension.readOnly = Boolean(plan)
+  const sample = el('p', '', 'sample-preview muted')
+  const updateSample = () => {
+    sample.textContent = samplePreviewText(sampleSource, modes.value, destination.value.trim(), template.value.trim())
+  }
+  for (const c of [modes, destination, template]) {
+    c.addEventListener('input', updateSample)
+    c.addEventListener('change', updateSample)
+  }
+  updateSample()
+  const preset = (label, next) => button(label, () => {
+    modes.value = next.mode
+    destination.value = next.relativeDirectory ?? ''
+    template.value = next.renameTemplate ?? ''
+    updateSample()
+  }, 'pill')
+  const varRow = (label, targetEl, tokens) => add(el('div', '', 'var-chips'),
+    el('small', label, 'muted'),
+    ...tokens.map((tok) => button(tok, () => insertAtCursor(targetEl, tok), 'var-chip')))
+  const guide = add(el('details', '', 'template-guide'),
+    el('summary', '模板变量与示例'),
+    varRow('重命名变量', template, ['{name}', '{ext}', '{date}', '{year}', '{month}', '{category}', '{seq}', '{title}']),
+    varRow('目录变量', destination, ['{category}', '{year}', '{month}', '{date}']),
+  )
   const generate = async () => {
     const active = currentRequest()
     const dirtyBefore = draft?.dirty.size
-    if (!confirmCoverage(scan) || !await settleDraft() || !active()) return
+    if (!await confirmCoverage(scan) || !await settleDraft() || !active()) return
     const saved = dirtyBefore && !draft.dirty.size
     const controller = new AbortController()
     requests.add(controller)
@@ -635,8 +853,15 @@ function generator(scan, plan) {
   return section(plan ? '基于当前预览调整' : '新建预览',
     el('p', plan ? `沿用原范围 · ${sourceLabel(plan, scan)}` : `${date(scan.startedAt)} · ${pretty(scan.status)} · ${scan.files} 个文件`),
     plan && el('p', '新预览不会沿用手动调整、勾选和审批。修改筛选条件请重新选择范围。', 'muted'),
+    add(el('div', '', 'preset-row'),
+      el('small', '快捷预设', 'muted'),
+      preset('按类型归档', { mode: 'category', relativeDirectory: '', renameTemplate: '' }),
+      preset('按年月归档', { mode: 'category', relativeDirectory: '{category}/{year}/{month}', renameTemplate: '' }),
+      preset('日期序号重命名', { mode: 'rename', relativeDirectory: '', renameTemplate: '{date}_{seq}' })),
     toolbar(field('整理方式', modes), field('模板', template), field('仅处理扩展名', extension),
       field('目标目录模板', destination), field('仅处理子分类', subtype), field('模板日期来源', dates), content.label),
+    sample,
+    guide,
     toolbar(button(plan ? '按原范围生成' : '生成', generate, 'primary'),
       plan && button('重新选择范围', () => reselect(plan))))
 }
@@ -697,7 +922,7 @@ async function planView() {
         container.append(section('此预览含附加限制，请重新核对范围。', button('重新选择范围', () => reselect(plan))))
       } else {
         state.reviewed = { id: plan.id, rootId, scanId: plan.scanId, scope, options: plan.options }
-        container.append(generator(scan, plan))
+        container.append(generator(scan, plan, plan.operations[0]?.source))
       }
     }
   }
@@ -712,11 +937,20 @@ async function planView() {
     target.setAttribute('aria-label', `${item.source} 的目标位置`)
     target.readOnly = Boolean(plan.undoBatchId) || check.control.disabled
     let privateName = false
+    const resetRow = button('还原', () => {
+      check.control.checked = item.selected
+      target.value = item.target ?? ''
+      privateName = false
+      change()
+    }, 'row-reset')
+    resetRow.hidden = true
+    resetRow.setAttribute('aria-label', `还原 ${item.source}`)
     const change = () => {
       const selected = check.control.checked
       const changedTarget = target.value !== (item.target ?? '')
       if (!changedTarget && selected === item.selected) dirty.delete(item.id)
       else dirty.set(item.id, { id: item.id, selected, target: changedTarget ? target.value : undefined, privateName })
+      resetRow.hidden = !dirty.has(item.id)
       unsaved.textContent = dirty.size ? `本页有 ${dirty.size} 项未保存，保存后更新统计。` : ''
     }
     check.control.addEventListener('change', change)
@@ -766,8 +1000,15 @@ async function planView() {
       change()
       notify('建议已填入，请核对并保存本页。')
     })
-    return [check.control, item.source, add(el('div'), target, ai, ai && progress, ai && cancelAI),
-      pretty(item.type), item.conflict ? `${item.reason} · ${item.conflict}` : item.reason]
+    const advice = item.conflict ? conflictLabels[item.conflict]?.[1] : null
+    const reasonCell = add(el('div'),
+      item.reason ? el('span', item.reason) : null,
+      advice ? el('small', ` · ${advice}`, 'muted') : null,
+      item.conflict ? el('small', ` (${item.conflict})`, 'muted conflict-code') : null,
+    )
+    return [check.control, item.source, el('span', bytes(item.size), 'size-cell'),
+      add(el('div'), add(el('div', '', 'target-row'), target, resetRow), ai, ai && progress, ai && cancelAI),
+      add(el('div', '', 'status-cell'), operationBadge(item), reasonCell)]
   })
   const save = async () => {
     if (!dirty.size) return plan
@@ -813,8 +1054,27 @@ async function planView() {
     state.offset = offset
     await render()
   }
-  const approval = button(plan.undoBatchId ? '确认撤销' : '确认执行', approve, 'primary', !plan.operationCount)
+  const approval = button(plan.undoBatchId ? '确认撤销' : '确认执行', approve, 'primary', !plan.operationCount || plan.expiresAt <= Date.now())
+  const ttlBadge = el('span', '', 'ttl-badge')
+  const updateTtl = () => {
+    const remaining = plan.expiresAt - Date.now()
+    const timeText = new Date(plan.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    if (remaining <= 0) {
+      ttlBadge.textContent = '预览已过期，请重新生成'
+      ttlBadge.className = 'ttl-badge ttl-badge--warn'
+      approval.disabled = true
+      clearInterval(ttlTimer)
+      ttlTimer = undefined
+      return
+    }
+    const mins = Math.max(1, Math.ceil(remaining / 60_000))
+    ttlBadge.textContent = `预览有效至 ${timeText}（剩 ${mins} 分）`
+    ttlBadge.className = remaining <= 120_000 ? 'ttl-badge ttl-badge--warn' : 'ttl-badge'
+  }
+  updateTtl()
+  ttlTimer = setInterval(updateTtl, 15_000)
   container.append(section(plan.undoBatchId ? '撤销预览' : '操作预览',
+    ttlBadge,
     impact(plan, scan), unsaved,
     toolbar(segmented([
       ['全部', state.planView === 'all', () => changeView('all')],
@@ -828,6 +1088,11 @@ async function planView() {
         await api('plan-select', { planId: plan.id, digest: current.digest, selected: true })
         await render()
       }),
+      button('取消全选', async () => {
+        const current = await save()
+        await api('plan-select', { planId: plan.id, digest: current.digest, selected: false })
+        await render()
+      }),
       button('本页全选可用项', () => {
         for (const row of edits.filter((row) => row.item.type !== 'SKIP')) {
           row.check.checked = true
@@ -837,7 +1102,7 @@ async function planView() {
       button('取消本页选择', () => { for (const row of edits) { row.check.checked = false; row.change() } }),
       button('保存本页调整', async () => { await save(); await render() }),
       button('取消整理', async () => {
-        if (dirty.size && !confirm('确认放弃本页修改并丢弃预览？')) return
+        if (dirty.size && !await confirmDialog('放弃修改并取消整理', '确认放弃本页未保存修改并丢弃当前预览？', '放弃并丢弃', 'danger')) return
         await api('plan-discard', { planId: plan.id, digest: plan.digest })
         draft = null
         state.plan = null
@@ -846,7 +1111,7 @@ async function planView() {
       capability.canExecute && (scope || plan.undoBatchId || plan.retryBatchId)
         ? approval : el('span', '只能预览'),
     ),
-    table(['选择', '原路径', '目标路径', '类型', '依据与冲突'], rows),
+    table(['选择', '原路径', '大小', '目标路径', '状态与依据'], rows),
     paging(plan.filteredTotal),
   ))
   return container
@@ -867,7 +1132,7 @@ function resolutionAction(entry, batch) {
     await view('plan', status.plan_id)
   })
   if (status.state === 'ready') return button('本次不再整理', async () => {
-    if (!confirm('放弃此项后不会自动重试，原文件和操作记录将保留。')) return
+    if (!await confirmDialog('放弃此项', '放弃此项后不会自动重试，原文件和操作记录将保留。', '放弃此项', 'danger')) return
     await api('recovery-abandon', { id, version: status.version })
     await render()
   })
@@ -880,7 +1145,7 @@ function resolutionAction(entry, batch) {
       el('p', `目标 ${observed.target} · 不存在`), acknowledgement.label),
       [['cancel','取消'], ['continue','继续']])
     if (choice !== 'continue' || !acknowledgement.control.checked) return
-    if (!confirm('仅结束本条核实？结果仍未证实，不计成功。该目录需要重新扫描。')) return
+    if (!await confirmDialog('结束人工核实', '仅结束本条核实？结果仍未证实，不计成功。该目录需要重新扫描。', '确认结案', 'danger')) return
     await api('recovery-close', { id, token: observed.token, checked: true, confirmed: true })
     await render()
   })
@@ -955,7 +1220,7 @@ async function recoveryView() {
         await api('database-verify', { name: backup.name })
         notify('备份完整性校验通过。')
       }), database.degraded ? button('恢复此备份', async () => {
-        if (!confirm(`确认恢复 ${date(backup.createdAt)} 的数据库备份？恢复后请重启 DSH，核对文件和历史记录。`)) return
+        if (!await confirmDialog('恢复数据库备份', `确认恢复 ${date(backup.createdAt)} 的数据库备份？恢复后请重启 DSH，核对文件和历史记录。`, '恢复备份', 'danger')) return
         await api('database-restore', { name: backup.name })
         state.restoreReady = true
         await render()
@@ -996,12 +1261,12 @@ function rootForm(root, capability) {
   if (root?.needsReauthorization) return section('确认恢复的目录',
     el('p', root.path), el('p', '确认只读访问后，旧索引可以继续在本机查看。可以在核对历史后另行设置写入或模型访问权限。'),
     toolbar(button('确认只读权限', async () => {
-      if (!confirm(`重新授予对 ${root.path} 的只读访问权限？`)) return
+      if (!await confirmDialog('确认只读权限', `重新授予对 ${root.path} 的只读访问权限？`, '确认授权', 'primary')) return
       await api('root-reauthorize', { rootId: root.id })
       await refreshRoots()
       await render()
     }, 'primary'), button('撤销授权', async () => {
-      if (!confirm('撤销此目录的访问授权和索引？')) return
+      if (!await confirmDialog('撤销目录授权', '撤销此目录的访问授权和索引？', '撤销授权', 'danger')) return
       await api('root-revoke', { rootId: root.id })
       await refreshRoots()
       await render()
@@ -1043,7 +1308,7 @@ function rootForm(root, capability) {
       if (root && Object.keys(delta).length) {
         const impact = await api('root-impact', { rootId: root.id })
         const affected = 'maxDepth' in delta || 'exclude' in delta ? impact.scans : impact.running
-        if (!confirm(`将失效 ${affected} 次扫描和 ${impact.plans} 个预览，停止 ${impact.running} 次扫描、${impact.ai} 个 AI 请求和 ${impact.duplicates ?? 0} 个查重任务。确认保存？`)) return
+        if (!await confirmDialog('保存目录设置', `将失效 ${affected} 次扫描和 ${impact.plans} 个预览，停止 ${impact.running} 次扫描、${impact.ai} 个 AI 请求和 ${impact.duplicates ?? 0} 个查重任务。确认保存？`, '确认保存', 'primary')) return
       }
       let result
       try {
@@ -1073,7 +1338,7 @@ function rootForm(root, capability) {
       await render()
       notify(root ? '目录设置已保存。' : '目录已授权。')
     }, 'primary'), root ? button('撤销授权', async () => {
-      if (!confirm('撤销此目录的访问授权？操作历史会按保留期继续保存。')) return
+      if (!await confirmDialog('撤销目录授权', '撤销此目录的访问授权？操作历史会按保留期继续保存。', '撤销授权', 'danger')) return
       await api('root-revoke', { rootId: root.id })
       selectScan(null)
       state.plan = null
@@ -1089,7 +1354,7 @@ async function capacityView() {
     table(['扫描日期','状态','条目','估算占用','操作'], scans.map((scan) => [
       date(scan.started_at), pretty(scan.status), scan.entries, bytes(scan.bytes),
       scan.referenced ? '预览、批次或恢复正在引用' : button('清理此索引', async () => {
-        if (!confirm(`确认清理 ${date(scan.started_at)} 的 ${scan.entries} 条索引？旧搜索和查重结果将失效。`)) return
+        if (!await confirmDialog('清理扫描索引', `确认清理 ${date(scan.started_at)} 的 ${scan.entries} 条索引？旧搜索和查重结果将失效。`, '清理索引', 'danger')) return
         await api('index-clean', { rootId, scanId: scan.id, generation: scan.generation, confirmed: true })
         if (scan.id === state.scan) selectScan(null)
         await render()
@@ -1166,7 +1431,7 @@ async function settingsView() {
         await render()
       }),
       button('删除规则', async () => {
-        if (!confirm(`删除规则「${rule.name}」？`)) return
+        if (!await confirmDialog('删除规则', `删除规则「${rule.name}」？`, '删除规则', 'danger')) return
         await saveRules({ rules: rules.filter((entry) => entry.id !== rule.id) })
         await render()
       }, 'danger'))]))), ruleForm)
@@ -1180,6 +1445,7 @@ function datetimeInput(value) {
 
 let renderId = 0
 let poll
+let ttlTimer
 function schedule() {
   clearTimeout(poll)
   poll = setTimeout(() => render().catch(showError), 1000)
@@ -1187,6 +1453,8 @@ function schedule() {
 
 async function render(search) {
   clearTimeout(poll)
+  clearInterval(ttlTimer)
+  ttlTimer = undefined
   const id = ++renderId
   const titles = { capacity: '索引容量', overview: '概览', scan: '扫描与分类', duplicates: '重复文件', plan: '整理预览',
     history: '操作历史', settings: '目录与规则', recovery: '异常恢复' }

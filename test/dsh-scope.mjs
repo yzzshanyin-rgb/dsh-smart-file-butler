@@ -52,10 +52,10 @@ export async function verifyScope(page, url, input) {
     await button('下一页').click()
     await text('第 26–31 项，共 31 项')
     const partial = async (label) => {
-      page.once('dialog', (dialog) => dialog.accept())
       const request = page.waitForResponse((res) => res.url().endsWith('/smart-file-butler/api') &&
         res.request().postDataJSON().action === 'plan')
       await button(label).click()
+      await page.getByRole('dialog').getByRole('button', { name: '继续预览已读取文件', exact: true }).click()
       const res = await request
       const args = res.request().postDataJSON()
       assert.equal(args.scanId, first.id)
@@ -82,6 +82,7 @@ export async function verifyScope(page, url, input) {
     for (const [label, count] of [['只看冲突', 1], ['只看已选', 30], ['全部', 31]]) {
       await button(label).click()
       await page.getByText(new RegExp('当前列表 ' + count + ' 项')).waitFor()
+      if (label === '只看冲突') await page.locator('.badge--conflict').getByText('目标已存在', { exact: true }).waitFor()
       await button('确认执行').click()
       const dialog = page.getByRole('dialog')
       await dialog.getByText('将整理 30 项，共 90 B').waitFor()
@@ -166,8 +167,8 @@ export async function verifyScope(page, url, input) {
     await button('按原范围生成').waitFor()
     const draft = page.getByRole('textbox', { name: /的目标位置/ }).first()
     await draft.fill('暂存.txt')
-    page.once('dialog', (dialog) => dialog.accept())
     await button('按原范围生成').click()
+    await page.getByRole('dialog').getByRole('button', { name: '继续预览已读取文件', exact: true }).click()
     await button('继续编辑').click()
     assert.equal(await draft.inputValue(), '暂存.txt')
     await button('重新选择范围').click()
@@ -186,8 +187,8 @@ export async function verifyScope(page, url, input) {
       await resume.promise
       try { await route.fulfill({ response }) } finally { done.resolve() }
     })
-    page.once('dialog', (dialog) => dialog.accept())
     await button('按原范围生成').click()
+    await page.getByRole('dialog').getByRole('button', { name: '继续预览已读取文件', exact: true }).click()
     await ready.promise
     await page.locator('#root').selectOption({ label: input })
     await page.getByRole('heading', { name: '新建预览' }).waitFor()

@@ -6,8 +6,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Butler, privacy } from './butler.js'
 import { canMove, excludedNames } from './guard.js'
 import { summarizePlan } from './plans.js'
-import { filters } from './scope.js'
-import type { Filters, Scope } from './scope.js'
+import { filters, SEARCH_SORTS } from './scope.js'
+import type { Filters, Scope, SearchSort } from './scope.js'
 import type { PlanEdit } from './plans.js'
 import { checkBackup, listBackups, restoreBackup, stateFailure } from './state.js'
 import { ButlerError, errorCode } from './types.js'
@@ -281,7 +281,12 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
       includeHidden: boolean(args.includeHidden), recursive: boolean(args.recursive, true),
     })
     case 'scan-cancel': return { requested: butler.cancelScan(uid(args.scanId)) }
-    case 'scan-status': return butler.status(uid(args.scanId), false, offset, limit)
+    case 'scan-status': {
+      const scanId = uid(args.scanId)
+      const status = butler.status(scanId, false, offset, limit)
+      if (!['completed', 'partial'].includes(status.status)) return status
+      return { ...status, ...butler.searchFacets(scanId) }
+    }
     case 'classify': return butler.classifications(uid(args.scanId), offset, limit, false,
       args.mode === 'content' ? 'content' : 'rules')
     case 'ai-cancel': return butler.cancelAI(owner.id, uid(args.token))
@@ -293,7 +298,11 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'duplicates-cancel': return butler.duplicateStatus(owner.id, uid(args.jobId), true)
     case 'duplicates-page': return butler.duplicatePage(owner.id, uid(args.jobId), offset, limit, optional(args.groupId),
       integer(args.pathOffset, 0, 100_000))
-    case 'search': return butler.search(uid(args.scanId), { ...filters(args as Filters), offset, limit })
+    case 'search': {
+      const sort = args.sort === undefined ? 'path_asc' : string(args.sort, 24)
+      if (!SEARCH_SORTS.includes(sort as SearchSort)) return invalid()
+      return butler.search(uid(args.scanId), { ...filters(args as Filters), offset, limit, sort: sort as SearchSort })
+    }
     case 'plan': {
       const mode = string(args.mode ?? 'category')
       if (mode !== 'category' && mode !== 'rename' && mode !== 'combined') return invalid()
