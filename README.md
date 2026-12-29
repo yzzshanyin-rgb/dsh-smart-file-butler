@@ -7,11 +7,11 @@
 npm 安装包面向 **Apple Silicon（macOS 14 或更新版本）**，支持 DSH **0.2.2-rc.5** 及 **0.3.0-rc.2 起的 0.3.0 预发布版与 0.x 正式版**（已在 `0.3.0-rc.5`、`0.3.0-rc.4`、`0.3.0-rc.3`、`0.3.0-rc.2`、`0.2.2-rc.5` 验证）。
 
 ```sh
-dsh plugin --profile web add dsh-smart-file-butler@1.2.0
+dsh plugin --profile web add dsh-smart-file-butler@1.2.1
 dsh web
 ```
 
-如果 DSH 提示旧包不兼容，请在原配置中选择 **1.2.0**。市场尚未同步时，Web 用户可以执行上面的命令。Desktop 用户可在插件管理中按 npm 包名安装 `dsh-smart-file-butler@1.2.0`。无需为旧版添加兼容性例外。升级前请先核实未完成的批次，保留原状态目录。
+如果 DSH 提示旧包不兼容，请在原配置中选择 **1.2.1**。市场尚未同步时，Web 用户可以执行上面的命令。Desktop 用户可在插件管理中按 npm 包名安装 `dsh-smart-file-butler@1.2.1`。无需为旧版添加兼容性例外。升级前请先核实未完成的批次，保留原状态目录。
 
 ### 本地源码构建
 
@@ -27,7 +27,7 @@ dsh web --patch ./cordis.dev.yml
 
 ```sh
 npm pack
-dsh plugin --profile web add ./dsh-smart-file-butler-1.2.0.tgz
+dsh plugin --profile web add ./dsh-smart-file-butler-1.2.1.tgz
 dsh web
 ```
 
@@ -119,8 +119,8 @@ node test/roundtrip.mjs            # macOS 临时 APFS/HFS+ 镜像
 SFB_TEST_WRITES=1 npm test         # macOS，允许测试子进程启用系统沙箱
 node test/benchmark.mjs            # 10,000 文件扫描基准
 node test/cross-volume.mjs         # macOS，创建并卸载临时测试磁盘镜像
-node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.2.0.tgz"
-node test/dsh-desktop-smoke.mjs "$PWD/dsh-smart-file-butler-1.2.0.tgz"  # 本机 Desktop 0.3.0-rc.4，临时配置
+node test/dsh-smoke.mjs /path/to/dsh "$PWD/dsh-smart-file-butler-1.2.1.tgz"
+node test/dsh-desktop-smoke.mjs "$PWD/dsh-smart-file-butler-1.2.1.tgz"  # 本机 Desktop 0.3.0-rc.5，临时配置
 ```
 
 需要完整浏览器验证时，额外设置 `SFB_TEST_BROWSER=1`。用 `SFB_PLAYWRIGHT` 指向可用的 Playwright 模块，用 `SFB_CHROME` 指向本机 Chrome 可执行文件。该测试在独立 DSH 配置和临时目录中验证登录保护、目录能力检测、备份、审批、移动及撤销。设置 `SFB_TEST_CORRUPT=1` 可验证数据库损坏后的只读诊断和备份恢复。两种模式都使用测试文件。

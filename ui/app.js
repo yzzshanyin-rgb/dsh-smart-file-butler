@@ -254,17 +254,27 @@ async function overview() {
     ['上次扫描', date(found?.finishedAt)],
     ['已索引文件', found?.files ?? '—'],
     ['预览中的冲突', result.plans[0]?.conflicts ?? '—'],
-  ), section('工作目录', el('p', currentRoot()?.path), el('p', capabilityMessage(capability)), toolbar(
-    button('扫描文件', startScan, 'primary'), button('目录与规则', () => view('settings')),
-  )), section('最近整理', ...(result.history.length ? result.history.map((batch) => toolbar(
-    el('span', batch.kind === 'undo' ? '撤销' : '整理', `badge ${batch.kind === 'undo' ? 'badge--rename' : 'badge--move'}`),
-    el('span', `${date(batch.startedAt)} · ${pretty(batch.status)} · ${batch.successCount} 成功 / ${batch.failedCount} 失败 / ${batch.skippedCount} 跳过`),
-    button('查看结果', () => view('history', batch.id)),
-  )) : [el('p', '暂无执行记录。', 'muted')])),
-  section('最近预览', ...(result.plans.length ? result.plans.map((plan) => toolbar(
-    el('span', `${date(plan.createdAt)} · ${plan.operationCount} 项`),
-    plan.batchId ? button('查看执行结果', () => view('history', plan.batchId)) : button('查看预览', () => view('plan', plan.id)),
-  )) : [el('p', '暂无整理预览。', 'muted')])))
+  ), add(el('div', '', 'overview-grid'),
+    add(el('div', '', 'overview-main'),
+      section('工作目录', el('p', currentRoot()?.path), el('p', capabilityMessage(capability)), toolbar(
+        button('扫描文件', startScan, 'primary'), button('目录与规则', () => view('settings')),
+      )),
+      section('最近预览', ...(result.plans.length ? result.plans.map((plan) => add(el('div', '', 'ledger-row'),
+        add(el('div', '', 'ledger-info'),
+          el('strong', `${plan.operationCount} 项`),
+          el('span', date(plan.createdAt), 'ledger-meta')),
+        plan.batchId ? button('查看执行结果', () => view('history', plan.batchId)) : button('查看预览', () => view('plan', plan.id)),
+      )) : [el('p', '暂无整理预览。', 'muted')])),
+    ),
+    add(el('div', '', 'overview-aside'),
+      section('最近整理', ...(result.history.length ? result.history.map((batch) => add(el('div', '', 'ledger-row'),
+        add(el('div', '', 'ledger-info'),
+          el('strong', batch.kind === 'undo' ? '撤销' : '整理', batch.kind === 'undo' ? 'ledger-kind ledger-kind--undo' : 'ledger-kind'),
+          el('span', `${date(batch.startedAt)} · ${pretty(batch.status)} · ${batch.successCount} 成功 / ${batch.failedCount} 失败 / ${batch.skippedCount} 跳过`, 'ledger-meta')),
+        button('查看结果', () => view('history', batch.id)),
+      )) : [el('p', '暂无执行记录。', 'muted')])),
+    ),
+  ))
 }
 
 function selectScan(id) {
@@ -356,13 +366,15 @@ async function scans(forDuplicates = false, search = state.search) {
       ['≥ 10 MiB', 10_485_760],
       ['≥ 100 MiB', 104_857_600],
     ].map(([label, bytesVal]) => {
-      const pill = button(label, () => startWith(bytesVal), 'pill')
+      const pill = button(label, () => startWith(bytesVal))
       pill.setAttribute('aria-pressed', String((existing?.minSize ?? 0) === bytesVal))
       return pill
     })
+    const minGroup = add(el('div', '', 'segmented'), ...minPills)
+    minGroup.setAttribute('role', 'group')
     const header = section('完全重复的文件',
       toolbar(field('最小字节数', minimum), start),
-      toolbar(el('small', '快速门槛', 'muted'), ...minPills),
+      toolbar(el('small', '快速门槛', 'muted'), minGroup),
       el('p', '理论冗余，不代表实际可释放空间。硬链接只计一次。隔离仅移动副本至 _待核对重复/，不会删除文件。', 'muted'))
     content.append(header)
     if (!existing) return content
@@ -434,7 +446,7 @@ async function scans(forDuplicates = false, search = state.search) {
             if (request === renderId) draw(result.groups[0].paths, pathOffset)
           }
           paths.replaceChildren(add(el('ul', '', 'dup-paths'), ...items.map((path) =>
-            add(el('li', '', 'dup-path-row'),
+            add(el('li', '', path === group.suggestedKeep ? 'dup-path-row dup-path-row--keep' : 'dup-path-row'),
               el('span', path),
               button('复制路径', () => copyText(path), 'pill')))))
           if (group.count > pageSize) paths.append(toolbar(
@@ -442,7 +454,8 @@ async function scans(forDuplicates = false, search = state.search) {
             button('下一页路径', () => load(offset + pageSize), '', offset + pageSize >= group.count)))
         }
         draw(group.paths, 0)
-        content.append(section(`${group.count} 个文件 · 理论冗余 ${bytes(group.redundantBytes)}`,
+        content.append(add(el('section', '', 'dup-group'),
+          el('h3', `${group.count} 个文件 · 理论冗余 ${bytes(group.redundantBytes)}`),
           toolbar(el('p', `建议保留 ${group.suggestedKeep}`, 'muted'),
             button('预览隔离副本', () => quarantine(group.id))), paths))
       }
@@ -1142,13 +1155,13 @@ async function planView() {
     await render()
   }
   const approval = button(plan.undoBatchId ? '确认撤销' : '确认执行', approve, 'primary', !plan.operationCount || plan.expiresAt <= Date.now())
-  const ttlBadge = el('span', '', 'ttl-badge')
+  const ttlBadge = el('span', '', 'ttl-status')
   const updateTtl = () => {
     const remaining = plan.expiresAt - Date.now()
     const timeText = new Date(plan.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     if (remaining <= 0) {
       ttlBadge.textContent = '预览已过期，请重新生成'
-      ttlBadge.className = 'ttl-badge ttl-badge--warn'
+      ttlBadge.className = 'ttl-status ttl-status--warn'
       approval.disabled = true
       clearInterval(ttlTimer)
       ttlTimer = undefined
@@ -1156,7 +1169,7 @@ async function planView() {
     }
     const mins = Math.max(1, Math.ceil(remaining / 60_000))
     ttlBadge.textContent = `预览有效至 ${timeText}（剩 ${mins} 分）`
-    ttlBadge.className = remaining <= 120_000 ? 'ttl-badge ttl-badge--warn' : 'ttl-badge'
+    ttlBadge.className = remaining <= 120_000 ? 'ttl-status ttl-status--warn' : 'ttl-status'
   }
   updateTtl()
   ttlTimer = setInterval(updateTtl, 15_000)
@@ -1414,9 +1427,10 @@ function rootForm(root, capability) {
     if (share.control.disabled) share.control.checked = false
   })
   const write = checked('允许人工审批后整理', root?.allowWrite, !state.writable)
+  const sub = (title, ...items) => add(el('div', '', 'subsection'), el('h3', title), ...items)
   return section(root ? '目录权限' : '添加目录',
-    section('扫描范围', toolbar(field('绝对路径', path, true), field('最大扫描深度', depth), field('排除规则（逗号分隔）', exclude, true))),
-    capability ? section('目录能力',
+    sub('扫描范围', toolbar(field('绝对路径', path, true), field('最大扫描深度', depth), field('排除规则（逗号分隔）', exclude, true))),
+    capability ? sub('目录能力',
       metrics(['可读取', capability.readable ? '是' : '否'], ['可生成预览', capability.canPreview ? '是' : '否'],
         ['可安全执行', capability.canExecute ? '是' : '否']),
       el('p', capabilityMessage(capability)),
@@ -1424,9 +1438,9 @@ function rootForm(root, capability) {
         capability.volume && (capability.volume.local ? capability.volume.removable ? '可移除本地卷' : '本地卷' : '网络卷'),
         capability.volume?.caseSensitive !== null && capability.volume && (capability.volume.caseSensitive ? '区分大小写' : '不区分大小写')]
         .filter(Boolean).join(' · '), 'muted')) : null,
-    section('整理写入', write.label),
-    section('DSH 对话可见范围', share.label, el('p', '名称和相对路径等元数据可随工具结果进入对话模型。', 'muted')),
-    section('Web AI 建议', field('允许发送的 AI 数据级别', privacy), el('p', 'L3 不发送路径字段，正文仍可能含敏感信息。', 'muted')),
+    sub('整理写入', write.label),
+    sub('DSH 对话可见范围', share.label, el('p', '名称和相对路径等元数据可随工具结果进入对话模型。', 'muted')),
+    sub('Web AI 建议', field('允许发送的 AI 数据级别', privacy), el('p', 'L3 不发送路径字段，正文仍可能含敏感信息。', 'muted')),
     el('p', 'DSH 模型访问需达到 L2 并单独开启。AI 建议逐文件确认发送。已发送的数据无法由插件撤回。', 'muted'),
     toolbar(button(root ? '保存目录设置' : '授权目录', async () => {
       if (!depth.value || !depth.checkValidity()) throw new Error('请输入最大深度，0 表示仅扫描根层。')
