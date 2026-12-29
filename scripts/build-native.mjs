@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 cpSync(join(root, 'ui'), join(root, 'dist', 'ui'), { recursive: true })
+const cliPath = join(root, 'dist', 'cli.js')
+if (existsSync(cliPath)) chmodSync(cliPath, 0o755)
 const platform = process.platform
 if (platform !== 'darwin' && platform !== 'linux') {
   console.log('此平台暂不提供原生文件系统适配器。')

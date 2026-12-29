@@ -900,3 +900,57 @@ button.row-reset[hidden] {
     min-height: 36px;
   }
 }
+
+/* v1.2.0 controls: task progress bars, duplicate path rows, rule trial summary */
+progress.task-progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-block: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  accent-color: var(--accent-fill);
+  background: var(--fill-2);
+}
+progress.task-progress::-webkit-progress-bar {
+  background: var(--fill-2);
+  border-radius: var(--radius-pill);
+}
+progress.task-progress::-webkit-progress-value {
+  background: var(--accent-fill);
+  border-radius: var(--radius-pill);
+}
+
+ul.dup-paths {
+  list-style: none;
+  padding-left: 0;
+  margin: var(--space-2) 0;
+}
+li.dup-path-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 6px 0;
+  border-bottom: 0.5px solid var(--separator);
+  overflow-wrap: anywhere;
+}
+li.dup-path-row:last-child {
+  border-bottom: 0;
+}
+li.dup-path-row > span {
+  min-width: 0;
+  flex: 1 1 12rem;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+
+.rule-trial:not(:empty) {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--fill-2);
+  font-size: 0.875rem;
+}

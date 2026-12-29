@@ -4,7 +4,7 @@ const notice = document.querySelector('#notice')
 const problem = document.querySelector('#problem')
 const nonce = document.querySelector('meta[name=sfb-nonce]').content
 const pageSize = 25
-const state = { view: 'overview', roots: [], root: null, scan: null, plan: null, batch: null, offset: 0, searchSort: 'path_asc' }
+const state = { view: 'overview', roots: [], root: null, scan: null, plan: null, batch: null, offset: 0, searchSort: 'path_asc', historyScope: 'all', historyKind: '' }
 const statuses = {
   pending: '等待中', running: '进行中', completed: '已完成', partial: '部分完成', failed: '失败',
   queued: '排队中', cancelled: '已取消', skipped: '跳过', succeeded: '成功', undone: '已撤销',
@@ -256,9 +256,11 @@ async function overview() {
     ['预览中的冲突', result.plans[0]?.conflicts ?? '—'],
   ), section('工作目录', el('p', currentRoot()?.path), el('p', capabilityMessage(capability)), toolbar(
     button('扫描文件', startScan, 'primary'), button('目录与规则', () => view('settings')),
-  )), section('最近整理',
-    result.history[0] ? toolbar(el('span', `${date(result.history[0].startedAt)} · ${pretty(result.history[0].status)}`),
-      button('查看结果', () => view('history', result.history[0].id))) : el('p', '暂无执行记录。', 'muted')),
+  )), section('最近整理', ...(result.history.length ? result.history.map((batch) => toolbar(
+    el('span', batch.kind === 'undo' ? '撤销' : '整理', `badge ${batch.kind === 'undo' ? 'badge--rename' : 'badge--move'}`),
+    el('span', `${date(batch.startedAt)} · ${pretty(batch.status)} · ${batch.successCount} 成功 / ${batch.failedCount} 失败 / ${batch.skippedCount} 跳过`),
+    button('查看结果', () => view('history', batch.id)),
+  )) : [el('p', '暂无执行记录。', 'muted')])),
   section('最近预览', ...(result.plans.length ? result.plans.map((plan) => toolbar(
     el('span', `${date(plan.createdAt)} · ${plan.operationCount} 项`),
     plan.batchId ? button('查看执行结果', () => view('history', plan.batchId)) : button('查看预览', () => view('plan', plan.id)),
@@ -326,36 +328,101 @@ async function scans(forDuplicates = false, search = state.search) {
     const existing = duplicateJobs.get(key)
     const minimum = input('number', existing?.minSize ?? 0)
     minimum.min = '0'
-    const start = button('检测重复文件', async () => {
-      const minSize = +minimum.value
-      const result = await api('duplicates-start', { scanId: current.id, minSize })
-      duplicateJobs.set(key, { ...result, minSize })
-      if (request === renderId && current.id === state.scan && rootId === state.root) await page(0)
-    }, 'primary')
-    const header = section('完全重复的文件', toolbar(field('最小字节数', minimum), start),
-      el('p', '理论冗余，不代表实际可释放空间。硬链接只计一次。', 'muted'))
+    minimum.setAttribute('aria-label', '最小字节数')
+    let dupStartSeq = 0
+    let minPills = []
+    const startWith = async (minSize) => {
+      if (!Number.isFinite(minSize) || minSize < 0) throw new Error('最小字节数必须大于或等于 0。')
+      const seq = ++dupStartSeq
+      minimum.value = String(minSize)
+      start.disabled = true
+      for (const pill of minPills) pill.disabled = true
+      try {
+        const result = await api('duplicates-start', { scanId: current.id, minSize })
+        if (seq !== dupStartSeq || request !== renderId || current.id !== state.scan || rootId !== state.root) return
+        duplicateJobs.set(key, { ...result, minSize })
+        await page(0)
+      } finally {
+        if (seq === dupStartSeq && request === renderId) {
+          start.disabled = false
+          for (const pill of minPills) pill.disabled = false
+        }
+      }
+    }
+    const start = button('检测重复文件', () => startWith(+minimum.value), 'primary')
+    minPills = [
+      ['全部', 0],
+      ['≥ 1 MiB', 1_048_576],
+      ['≥ 10 MiB', 10_485_760],
+      ['≥ 100 MiB', 104_857_600],
+    ].map(([label, bytesVal]) => {
+      const pill = button(label, () => startWith(bytesVal), 'pill')
+      pill.setAttribute('aria-pressed', String((existing?.minSize ?? 0) === bytesVal))
+      return pill
+    })
+    const header = section('完全重复的文件',
+      toolbar(field('最小字节数', minimum), start),
+      toolbar(el('small', '快速门槛', 'muted'), ...minPills),
+      el('p', '理论冗余，不代表实际可释放空间。硬链接只计一次。隔离仅移动副本至 _待核对重复/，不会删除文件。', 'muted'))
     content.append(header)
     if (!existing) return content
     const { jobId } = existing
     try {
       const job = await api('duplicates-status', { jobId })
       if (request !== renderId || current.id !== state.scan || job.scanId !== current.id) return content
-      header.append(el('p', `${pretty(job.status)} · ${job.candidates ? '已核验 ' + job.verified + ' / ' + job.candidates + ' 个候选文件' : '按大小分组'}`))
-      if (['queued','running'].includes(job.status)) {
+      const statusText = (info) => `${pretty(info.status)} · ${info.candidates ? '已核验 ' + info.verified + ' / ' + info.candidates + ' 个候选文件' : '按大小分组'}`
+      const progressText = el('p', statusText(job))
+      progressText.setAttribute('role', 'status')
+      header.append(progressText)
+      if (['queued', 'running'].includes(job.status)) {
         start.disabled = true
-        header.append(button('停止查重', async () => {
+        for (const pill of minPills) pill.disabled = true
+        const bar = el('progress', '', 'task-progress')
+        if (job.candidates > 0) {
+          bar.max = job.candidates
+          bar.value = job.verified
+        }
+        header.append(bar, button('停止查重', async () => {
           await api('duplicates-cancel', { jobId })
           if (request === renderId) await render()
         }))
-        schedule()
+        scheduleTask(request, async () => {
+          const next = await api('duplicates-status', { jobId })
+          if (request !== renderId || current.id !== state.scan || next.scanId !== current.id) return false
+          progressText.textContent = statusText(next)
+          if (next.candidates > 0) {
+            bar.max = next.candidates
+            bar.value = next.verified
+          } else {
+            bar.removeAttribute('value')
+          }
+          if (!['queued', 'running'].includes(next.status)) {
+            await render()
+            return false
+          }
+          return true
+        })
       }
       if (job.status === 'cancelled') header.append(el('p', '本次检测已取消，可重新检测。'))
       if (job.status === 'failed') header.append(el('p', '检测失败，请核对目录权限后重新检测。', 'error'))
-      if (!['completed','partial'].includes(job.status)) return content
+      if (!['completed', 'partial'].includes(job.status)) return content
       const results = await api('duplicates-page', { jobId, offset: state.offset, limit: pageSize })
       if (request !== renderId || rootId !== state.root) return content
       header.append(metrics(['重复组', results.groupCount], ['涉及路径', results.totalPaths],
         ['理论冗余', bytes(results.totalRedundantBytes)], ['校验失败', results.failed]))
+      const quarantine = async (groupId) => {
+        const plan = await api('duplicates-quarantine', groupId ? { jobId, groupId } : { jobId })
+        if (request === renderId) await view('plan', plan.id)
+      }
+      header.append(toolbar(
+        button('导出查重 JSON', async () => {
+          const report = await api('duplicates-report', { jobId })
+          const link = el('a')
+          link.href = report.url
+          link.click()
+        }),
+        results.groupCount > 0 ? button('预览隔离全部副本', () => quarantine(), 'primary') : null,
+      ))
       if (results.scanPartial || results.failed) {
         header.append(el('p', `${results.scanPartial ? '扫描不完整。' : ''}仅统计已核验的文件，请重新扫描后再检测。`, 'error'))
       } else if (!results.groupCount) header.append(el('p', '此次检测未发现重复文件。'))
@@ -366,14 +433,18 @@ async function scans(forDuplicates = false, search = state.search) {
             const result = await api('duplicates-page', { jobId, groupId: group.id, pathOffset })
             if (request === renderId) draw(result.groups[0].paths, pathOffset)
           }
-          paths.replaceChildren(add(el('ul'), ...items.map((path) => el('li', path))))
+          paths.replaceChildren(add(el('ul', '', 'dup-paths'), ...items.map((path) =>
+            add(el('li', '', 'dup-path-row'),
+              el('span', path),
+              button('复制路径', () => copyText(path), 'pill')))))
           if (group.count > pageSize) paths.append(toolbar(
             button('上一页路径', () => load(offset - pageSize), '', !offset),
             button('下一页路径', () => load(offset + pageSize), '', offset + pageSize >= group.count)))
         }
         draw(group.paths, 0)
         content.append(section(`${group.count} 个文件 · 理论冗余 ${bytes(group.redundantBytes)}`,
-          el('p', `建议保留 ${group.suggestedKeep}`, 'muted'), paths))
+          toolbar(el('p', `建议保留 ${group.suggestedKeep}`, 'muted'),
+            button('预览隔离副本', () => quarantine(group.id))), paths))
       }
       content.append(paging(results.groupCount))
     } catch (error) {
@@ -386,12 +457,25 @@ async function scans(forDuplicates = false, search = state.search) {
   const scan = await api('scan-status', { scanId: current.id, offset: state.offset,
     limit: ['completed', 'partial'].includes(current.status) ? 0 : pageSize })
   if (request !== renderId || rootId !== state.root || scan.rootId !== rootId) return content
-  content.append(metrics(['状态', pretty(scan.status)], ['文件', scan.files], ['子目录', scan.directories], ['跳过', scan.skipped], ['失败', scan.failed]))
+  const scanMetrics = metrics(['状态', pretty(scan.status)], ['文件', scan.files], ['子目录', scan.directories], ['跳过', scan.skipped], ['失败', scan.failed])
+  content.append(scanMetrics)
   if (scan.warnings.length) content.append(section('扫描问题', add(el('ul'), ...scan.warnings.map((warning) =>
     el('li', `${warning.path || '根目录'} · ${warning.code}`)))))
   if (['pending', 'running'].includes(scan.status)) {
-    content.append(button('取消扫描', async () => { await api('scan-cancel', { scanId: scan.id }); await render() }))
-    schedule()
+    const bar = el('progress', '', 'task-progress')
+    content.append(bar, button('取消扫描', async () => { await api('scan-cancel', { scanId: scan.id }); await render() }))
+    const values = scanMetrics.querySelectorAll('strong')
+    scheduleTask(request, async () => {
+      const next = await api('scan-status', { scanId: scan.id, limit: 0 })
+      if (request !== renderId || rootId !== state.root || next.rootId !== rootId) return false
+      const items = [pretty(next.status), next.files, next.directories, next.skipped, next.failed]
+      items.forEach((value, index) => { if (values[index]) values[index].textContent = String(value) })
+      if (!['pending', 'running'].includes(next.status)) {
+        await render()
+        return false
+      }
+      return true
+    })
     return content
   }
   if (['completed', 'partial'].includes(scan.status)) {
@@ -698,6 +782,9 @@ async function reviewAI(ids, level, signal, previous = []) {
 function sourceLabel(plan, scan) {
   if (plan.undoBatchId) return `恢复原批次 · ${plan.undoBatchId}`
   if (plan.retryBatchId) return `原批次 ${plan.retryBatchId} · 已核实未执行`
+  if (plan.duplicateQuarantine) {
+    return [date(scan?.startedAt), '重复文件隔离预览 · _待核对重复/'].filter(Boolean).join(' · ')
+  }
   const scope = plan.scope
   if (!scope) return '未记录范围，请重新查找'
   const { values, loss } = restoreFilters(plan)
@@ -912,7 +999,7 @@ async function planView() {
   const capability = await api('root-capability', { rootId })
   if (!active() || plan.id !== state.plan) return container
   state.reviewed = null
-  if (scope && !plan.undoBatchId && !plan.retryBatchId) {
+  if (scope && !plan.undoBatchId && !plan.retryBatchId && !plan.duplicateQuarantine) {
     if (!scan || !['completed', 'partial'].includes(scan.status)) {
       container.append(section('原扫描已失效', el('p', '请重新选择扫描后查找。'), button('重新查找', () => reselect(plan))))
       return container
@@ -935,7 +1022,7 @@ async function planView() {
     check.control.setAttribute('aria-label', `选择 ${item.source}`)
     const target = input('text', item.target ?? '', '填写相对目标路径')
     target.setAttribute('aria-label', `${item.source} 的目标位置`)
-    target.readOnly = Boolean(plan.undoBatchId) || check.control.disabled
+    target.readOnly = Boolean(plan.undoBatchId || plan.duplicateQuarantine) || check.control.disabled
     let privateName = false
     const resetRow = button('还原', () => {
       check.control.checked = item.selected
@@ -962,7 +1049,7 @@ async function planView() {
     progress.setAttribute('role', 'status')
     const cancelAI = button('取消 AI 建议', () => activeAI?.abort())
     cancelAI.hidden = true
-    const ai = state.ai && level > 0 && !plan.undoBatchId && button('AI 建议', async () => {
+    const ai = state.ai && level > 0 && !plan.undoBatchId && !plan.duplicateQuarantine && button('AI 建议', async () => {
       const before = target.value
       activeAI = new AbortController()
       requests.add(activeAI)
@@ -1152,25 +1239,66 @@ function resolutionAction(entry, batch) {
 }
 
 async function history(recovering = false) {
+  const request = renderId
   const batchId = recovering ? state.recoveryBatch : state.batch
   if (!batchId) {
-    const batches = await api('history', { offset: state.offset, limit: pageSize + 1 })
-    return section(null, toolbar(button('清理过期记录', async () => {
-      notify(`已清理 ${(await api('cleanup')).deleted} 条记录。`)
-      await render()
-    })), batches.length ? table(['日期', '类型', '目录', '状态', '成功 / 失败 / 跳过', ''], batches.slice(0, pageSize).map((batch) =>
-      [date(batch.startedAt), batch.kind === 'undo' ? '撤销' : '整理', batch.rootPath,
-        pretty(batch.status), `${batch.successCount} / ${batch.failedCount} / ${batch.skippedCount}`,
-        button('查看明细', () => view('history', batch.id))])) : el('p', '暂无操作记录。', 'muted'),
-    toolbar(button('上一页', () => page(state.offset - pageSize), '', !state.offset),
-      button('下一页', () => page(state.offset + pageSize), '', batches.length <= pageSize)))
+    const scope = state.historyScope === 'current' && state.root ? 'current' : 'all'
+    const rootId = scope === 'current' ? state.root : undefined
+    const kind = state.historyKind || undefined
+    const batches = await api('history', { offset: state.offset, limit: pageSize + 1, rootId, kind })
+    return section(null,
+      toolbar(
+        segmented([
+          ['全部目录', scope === 'all', () => { state.historyScope = 'all'; return page(0) }],
+          ['当前目录', scope === 'current', () => { if (!state.root) return; state.historyScope = 'current'; return page(0) }],
+        ]),
+        segmented([
+          ['全部类型', !state.historyKind, () => { state.historyKind = ''; return page(0) }],
+          ['整理', state.historyKind === 'organize', () => { state.historyKind = 'organize'; return page(0) }],
+          ['撤销', state.historyKind === 'undo', () => { state.historyKind = 'undo'; return page(0) }],
+        ]),
+        button('清理过期记录', async () => {
+          notify(`已清理 ${(await api('cleanup')).deleted} 条记录。`)
+          await render()
+        }),
+      ),
+      batches.length ? table(['日期', '类型', '目录', '状态', '成功 / 失败 / 跳过', ''], batches.slice(0, pageSize).map((batch) =>
+        [date(batch.startedAt), batch.kind === 'undo' ? '撤销' : '整理', batch.rootPath,
+          pretty(batch.status), `${batch.successCount} / ${batch.failedCount} / ${batch.skippedCount}`,
+          button('查看明细', () => view('history', batch.id))])) : el('p', '暂无操作记录。', 'muted'),
+      toolbar(button('上一页', () => page(state.offset - pageSize), '', !state.offset),
+        button('下一页', () => page(state.offset + pageSize), '', batches.length <= pageSize)))
   }
   const batch = await api(recovering ? 'recovery-detail' : 'batch', { batchId, offset: state.offset, limit: pageSize })
-  if (batch.status === 'running') schedule()
+  if (request !== renderId) return el('div')
+  const batchMetrics = metrics(['状态', pretty(batch.status)], ['成功', batch.successCount], ['失败', batch.failedCount], ['已选', batch.selectedCount ?? '—'], ['未选择', batch.unselectedCount ?? '—'], ['保留', batch.blockedCount ?? '—'],
+    ['已选但未执行', batch.selectedCount == null || batch.unselectedCount == null || batch.blockedCount == null
+      ? '—' : batch.skippedCount - batch.unselectedCount - batch.blockedCount], ['待核实', batch.recoveryCount])
+  const progressBar = batch.status === 'running' ? el('progress', '', 'task-progress') : null
+  if (progressBar) {
+    progressBar.max = Math.max(1, batch.operationCount)
+    progressBar.value = batch.successCount + batch.failedCount + batch.skippedCount
+    const values = batchMetrics.querySelectorAll('strong')
+    scheduleTask(request, async () => {
+      const next = await api(recovering ? 'recovery-detail' : 'batch', { batchId, offset: state.offset, limit: pageSize })
+      if (request !== renderId) return false
+      const done = next.successCount + next.failedCount + next.skippedCount
+      progressBar.max = Math.max(1, next.operationCount)
+      progressBar.value = done
+      const skippedSelected = next.selectedCount == null || next.unselectedCount == null || next.blockedCount == null
+        ? '—' : next.skippedCount - next.unselectedCount - next.blockedCount
+      const items = [pretty(next.status), next.successCount, next.failedCount, next.selectedCount ?? '—',
+        next.unselectedCount ?? '—', next.blockedCount ?? '—', skippedSelected, next.recoveryCount]
+      items.forEach((value, index) => { if (values[index]) values[index].textContent = String(value) })
+      if (next.status !== 'running') {
+        await render()
+        return false
+      }
+      return true
+    })
+  }
   return section(batch.kind === 'undo' ? '撤销结果' : '整理结果', el('p', batch.rootPath),
-    metrics(['状态', pretty(batch.status)], ['成功', batch.successCount], ['失败', batch.failedCount], ['已选', batch.selectedCount ?? '—'], ['未选择', batch.unselectedCount ?? '—'], ['保留', batch.blockedCount ?? '—'],
-      ['已选但未执行', batch.selectedCount == null || batch.unselectedCount == null || batch.blockedCount == null
-        ? '—' : batch.skippedCount - batch.unselectedCount - batch.blockedCount], ['待核实', batch.recoveryCount]),
+    batchMetrics, progressBar,
     toolbar(button(recovering ? '返回异常恢复' : '返回历史', () => view(recovering ? 'recovery' : 'history')),
       batch.status === 'running' ? button('停止未开始的操作', async () => { await api('batch-cancel', { batchId: batch.id }); await render() }) : null,
       batch.recoveryCount ? button('核实文件状态', async () => { await api('reconcile', { batchId: batch.id }); await render() }) : null,
@@ -1379,48 +1507,102 @@ async function settingsView() {
   const capability = root ? await api('root-capability', { rootId: root.id }) : null
   const ruleForm = el('div')
   const categories = [['', '不限'], ...['文档', '表格', '演示文稿', '图片', '视频', '音频', '压缩包', '安装包', '代码', '其他'].map((text) => [text, text])]
+  const rulePresets = [
+    ['安装包归档', { name: '安装包归档', priority: 10, enabled: true, when: { extensions: ['dmg', 'pkg', 'zip'] }, action: { category: '安装包', directory: '安装包' } }],
+    ['发票归档', { name: '发票归档', priority: 20, enabled: true, when: { extensions: ['pdf'], keywords: ['发票', 'invoice'] }, action: { category: '文档', directory: '财务/发票' } }],
+    ['合同归档', { name: '合同归档', priority: 20, enabled: true, when: { extensions: ['pdf', 'docx'], keywords: ['合同', '协议'] }, action: { category: '文档', directory: '工作/合同' } }],
+    ['截图归档', { name: '截图归档', priority: 10, enabled: true, when: { extensions: ['png'], keywords: ['截屏', 'screenshot'] }, action: { category: '图片', directory: '图片/截图' } }],
+  ]
   const openRule = (rule) => {
     const name = input('text', rule?.name)
     const priority = input('number', rule?.priority ?? 0)
     const enabled = checked('启用规则', rule?.enabled !== false)
     const skip = checked('保留文件原位', rule?.action.skip)
-    const whenFields = [
+    const makeWhen = (items) => items.map(([key, label, initial]) => [key, label, input(key.endsWith('Size') ? 'number' : 'text', initial)])
+    const basicWhen = makeWhen([
       ['extensions', '扩展名（逗号分隔）', rule?.when.extensions?.join(', ')],
-      ['nameGlob', '文件名通配式', rule?.when.nameGlob],
-      ['under', '来源相对目录', rule?.when.under],
-      ['mimeType', 'MIME 类型', rule?.when.mimeType],
       ['keywords', '包含关键词', rule?.when.keywords?.join(', ')],
-      ['excludeKeywords', '排除关键词', rule?.when.excludeKeywords?.join(', ')],
       ['minSize', '最小字节数', rule?.when.minSize],
       ['maxSize', '最大字节数', rule?.when.maxSize],
-    ].map(([key, label, initial]) => [key, label, input(key.endsWith('Size') ? 'number' : 'text', initial)])
+    ])
+    const advancedWhen = makeWhen([
+      ['under', '来源相对目录', rule?.when.under],
+      ['nameGlob', '文件名通配式', rule?.when.nameGlob],
+      ['mimeType', 'MIME 类型', rule?.when.mimeType],
+      ['excludeKeywords', '排除关键词', rule?.when.excludeKeywords?.join(', ')],
+    ])
+    const whenFields = [...basicWhen, ...advancedWhen]
     const start = input('datetime-local', datetimeInput(rule?.when.modifiedAfter))
     const end = input('datetime-local', datetimeInput(rule?.when.modifiedBefore))
     const matchCategory = select(categories, rule?.when.category)
     const toCategory = select(categories, rule?.action.category)
     const directory = input('text', rule?.action.directory, '文档/PDF')
     const rename = input('text', rule?.action.rename, '{name}_{seq}')
-    ruleForm.replaceChildren(section(rule ? '编辑规则' : '新增规则',
+    const trial = el('div', '', 'rule-trial')
+    trial.setAttribute('role', 'status')
+    let trialSeq = 0
+    const clearTrial = () => { trialSeq++; trial.replaceChildren() }
+    for (const c of [name, priority, enabled.control, skip.control, start, end, matchCategory, toCategory, directory, rename, ...whenFields.map(([, , control]) => control)]) {
+      c.addEventListener('input', clearTrial)
+      c.addEventListener('change', clearTrial)
+    }
+    const buildRule = () => {
+      const when = Object.fromEntries(whenFields.filter(([, , control]) => control.value !== '').map(([key, , control]) => [
+        key, ['extensions', 'keywords', 'excludeKeywords'].includes(key)
+          ? control.value.split(',').map((part) => part.trim()).filter(Boolean)
+          : key.endsWith('Size') ? +control.value : control.value,
+      ]))
+      if (start.value) when.modifiedAfter = new Date(start.value).getTime()
+      if (end.value) when.modifiedBefore = new Date(end.value).getTime()
+      if (matchCategory.value) when.category = matchCategory.value
+      const action = { skip: skip.control.checked || undefined, category: toCategory.value || undefined,
+        directory: directory.value || undefined, rename: rename.value || undefined }
+      return { id: rule?.id ?? crypto.randomUUID(), name: name.value, priority: +priority.value,
+        enabled: enabled.control.checked, when, action }
+    }
+    const advancedDetails = add(el('details', '', 'template-guide'),
+      el('summary', '高级匹配条件'),
+      toolbar(...advancedWhen.map(([, label, control]) => field(label, control))))
+    if (advancedWhen.some(([, , control]) => control.value !== '')) advancedDetails.open = true
+    const presetBar = !rule?.id ? add(el('div', '', 'preset-row'),
+      el('small', '快速模板', 'muted'),
+      ...rulePresets.map(([label, preset]) => button(label, () => openRule(preset), 'pill'))) : null
+    ruleForm.replaceChildren(section(rule?.id ? '编辑规则' : '新增规则',
+      presetBar,
       toolbar(field('规则名称', name, true), field('优先级', priority), enabled.label),
-      toolbar(...whenFields.map(([, label, control]) => field(label, control)), field('源分类', matchCategory),
+      toolbar(...basicWhen.map(([, label, control]) => field(label, control)), field('源分类', matchCategory),
         field('修改时间自', start), field('修改时间至', end)),
+      advancedDetails,
       toolbar(field('目标目录', directory, true), field('命名模板', rename), field('设置分类', toCategory), skip.label),
-      button('保存规则', async () => {
-        const when = Object.fromEntries(whenFields.filter(([, , control]) => control.value !== '').map(([key, , control]) => [
-          key, ['extensions', 'keywords', 'excludeKeywords'].includes(key)
-            ? control.value.split(',').map((part) => part.trim()).filter(Boolean)
-            : key.endsWith('Size') ? +control.value : control.value,
-        ]))
-        if (start.value) when.modifiedAfter = new Date(start.value).getTime()
-        if (end.value) when.modifiedBefore = new Date(end.value).getTime()
-        if (matchCategory.value) when.category = matchCategory.value
-        const action = { skip: skip.control.checked || undefined, category: toCategory.value || undefined,
-          directory: directory.value || undefined, rename: rename.value || undefined }
-        const updated = { id: rule?.id ?? crypto.randomUUID(), name: name.value, priority: +priority.value,
-          enabled: enabled.control.checked, when, action }
-        await saveRules({ rules: [...rules.filter((item) => item.id !== updated.id), updated] })
-        await render()
-      }, 'primary')))
+      toolbar(
+        button('保存规则', async () => {
+          const updated = buildRule()
+          await saveRules({ rules: [...rules.filter((item) => item.id !== updated.id), updated] })
+          await render()
+        }, 'primary'),
+        button('试算命中', async () => {
+          const seq = ++trialSeq
+          const res = await api('rules-preview', { rootId: state.root, rule: buildRule() })
+          if (seq !== trialSeq) return
+          if (!res.hasScan) {
+            trial.replaceChildren(el('p', '当前目录尚无已完成的扫描，请先扫描后再试算。', 'muted'))
+            return
+          }
+          const lines = [
+            el('strong', `预计命中 ${res.matchedCount} / ${res.totalFiles} 个文件`),
+            el('p', `基于扫描 ${date(res.scanStartedAt)}${res.scanPartial ? '（部分扫描，仅含已读取文件）' : ''}`, res.scanPartial ? 'error' : 'muted'),
+          ]
+          if (res.conflicts.length) {
+            lines.push(el('p', `同优先级生效冲突：${res.conflicts.map((c) => `${c.ruleName}（${c.count} 项）`).join('、')}`, 'error'))
+          }
+          if (res.samples.length) {
+            lines.push(add(el('ul'), ...res.samples.map((item) => el('li', item))))
+          }
+          trial.replaceChildren(...lines)
+        }, '', !state.root),
+        button('取消', () => { ruleForm.replaceChildren() }),
+      ),
+      trial))
   }
   return add(el('div'), root && !root.needsReauthorization && button('扫描索引容量', () => view('capacity')), rootForm(), root ? rootForm(root, capability) : null, section('默认保护',
     el('p', state.excluded.join('、'), 'muted'), el('p', `操作历史默认保留 ${state.retention} 天；待核实记录继续保留。`, 'muted')),
@@ -1443,12 +1625,61 @@ function datetimeInput(value) {
   return new Date(time.getTime() - time.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
 }
 
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      notify('已复制路径')
+      return
+    } catch {
+      // Fall back to execCommand below.
+    }
+  }
+  const box = el('textarea')
+  box.value = text
+  box.setAttribute('readonly', '')
+  box.style.position = 'fixed'
+  box.style.opacity = '0'
+  document.body.append(box)
+  try {
+    box.select()
+    const ok = document.execCommand('copy')
+    if (!ok) throw new Error('浏览器未允许复制')
+    notify('已复制路径')
+  } catch {
+    notify('复制失败，请手动选中路径复制')
+  } finally {
+    box.remove()
+  }
+}
+
 let renderId = 0
 let poll
 let ttlTimer
 function schedule() {
   clearTimeout(poll)
   poll = setTimeout(() => render().catch(showError), 1000)
+}
+function scheduleTask(id, tick) {
+  if (id !== renderId) return
+  clearTimeout(poll)
+  let failures = 0
+  const run = async () => {
+    if (id !== renderId) return
+    try {
+      const keepGoing = await tick()
+      failures = 0
+      if (keepGoing && id === renderId) poll = setTimeout(run, 1000)
+    } catch (error) {
+      if (id !== renderId) return
+      if (++failures < 3) {
+        poll = setTimeout(run, 2000)
+        return
+      }
+      showError(error)
+    }
+  }
+  poll = setTimeout(run, 1000)
 }
 
 async function render(search) {

@@ -44,6 +44,7 @@ interface Session {
   expiresAt: number
   controller: AbortController
   report?: { ticket: string; batchId: string; expiresAt: number }
+  duplicateReport?: { ticket: string; jobId: string; expiresAt: number }
 }
 
 const uiDirectory = new URL('./ui/', import.meta.url)
@@ -298,6 +299,20 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'duplicates-cancel': return butler.duplicateStatus(owner.id, uid(args.jobId), true)
     case 'duplicates-page': return butler.duplicatePage(owner.id, uid(args.jobId), offset, limit, optional(args.groupId),
       integer(args.pathOffset, 0, 100_000))
+    case 'duplicates-report': {
+      const jobId = uid(args.jobId)
+      butler.duplicateExport(owner.id, jobId)
+      owner.duplicateReport = { ticket: randomBytes(24).toString('base64url'), jobId, expiresAt: Date.now() + 60_000 }
+      return { url: `${webPath}/duplicates-report?ticket=${owner.duplicateReport.ticket}` }
+    }
+    case 'duplicates-quarantine': {
+      let groupId: string | undefined
+      if (args.groupId !== undefined) {
+        if (typeof args.groupId !== 'string' || !/^[0-9a-f]{24}$/u.test(args.groupId)) return invalid()
+        groupId = args.groupId
+      }
+      return planPage(await butler.duplicateQuarantinePlan(owner.id, uid(args.jobId), groupId))
+    }
     case 'search': {
       const sort = args.sort === undefined ? 'path_asc' : string(args.sort, 24)
       if (!SEARCH_SORTS.includes(sort as SearchSort)) return invalid()
@@ -328,7 +343,11 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'approve': return butler.operations.approve(uid(args.planId), string(args.digest, 64), owner.id)
     case 'receipt': return butler.operations.receipt(uid(args.planId), string(args.digest, 64), string(args.token, 80), owner.id)
     case 'execute': return butler.operations.start(uid(args.planId), string(args.digest, 64), string(args.token, 80), owner.id)
-    case 'history': return butler.history(offset, limit, args.rootId === undefined ? undefined : uid(args.rootId))
+    case 'history': {
+      const kind = args.kind === undefined || args.kind === '' ? undefined : string(args.kind, 16)
+      if (kind !== undefined && kind !== 'organize' && kind !== 'undo') return invalid()
+      return butler.history(offset, limit, args.rootId === undefined ? undefined : uid(args.rootId), false, kind)
+    }
     case 'batch': return butler.batch(uid(args.batchId), offset, limit)
     case 'report': {
       const batch = butler.operations.batch(uid(args.batchId))
@@ -359,6 +378,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
     case 'database-verify': return butler.verifyBackup(string(args.name, 120))
     case 'cleanup': return { deleted: butler.operations.cleanup() }
     case 'rules': return butler.ruleSettings()
+    case 'rules-preview': return butler.previewRule(uid(args.rootId), args.rule)
     case 'rules-save': {
       if (!args.expectedRevision) throw new ButlerError('SFB_RULES_STALE', '请刷新并重新核对规则。')
       butler.setRules(args.rules, string(args.expectedRevision, 64))
@@ -396,6 +416,7 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       sessions.delete(key)
       session.controller.abort()
       delete session.report
+      delete session.duplicateReport
       if (service instanceof Butler) service.expireOwner(session.id)
     }
     let lastPeer = connection.browserPeer
@@ -403,7 +424,10 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
       const now = Date.now()
       for (const [key, session] of sessions) {
         if (session.expiresAt <= now) expire(key)
-        else if (session.report && session.report.expiresAt <= now) delete session.report
+        else {
+          if (session.report && session.report.expiresAt <= now) delete session.report
+          if (session.duplicateReport && session.duplicateReport.expiresAt <= now) delete session.duplicateReport
+        }
       }
     }
     const touchSession = (browser: string, session: Session) => {
@@ -531,6 +555,22 @@ export function registerWeb(ctx: Context, service: Butler | { path: string; erro
         'content-disposition': `attachment; filename="smart-file-${batch.id}.json"` })
       const signal = peer.signal ? AbortSignal.any([peer.signal, session.controller.signal]) : session.controller.signal
       await pipeline(reportJson(service, batch), res, { signal })
+    })
+    if (service instanceof Butler) register(`${webPath}/duplicates-report`, async (req, res, browser) => {
+      if (req.method !== 'GET') return send(res, 405, 'text/plain', '')
+      const session = sessions.get(browser)
+      const grant = session?.duplicateReport
+      const ticket = new URL(req.url ?? '', server.getOrigin()).searchParams.get('ticket')
+      if (!session || session.expiresAt <= Date.now() || !grant || grant.expiresAt <= Date.now() ||
+          req.headers['sec-fetch-site'] !== 'same-origin' || !equalSecret(ticket, grant.ticket)) {
+        throw new ButlerError('SFB_FORBIDDEN', '查重报告链接已失效，请重新导出。')
+      }
+      delete session.duplicateReport
+      touchSession(browser, session)
+      const report = service.duplicateExport(session.id, grant.jobId)
+      res.writeHead(200, { ...defaultHeaders, 'content-type': 'application/json; charset=utf-8',
+        'content-disposition': `attachment; filename="smart-file-duplicates-${report.jobId}.json"` })
+      res.end(JSON.stringify(report) + '\n')
     })
   }
 }

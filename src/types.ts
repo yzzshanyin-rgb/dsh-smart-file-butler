@@ -137,6 +137,16 @@ export interface Operation {
   reversesId?: string
   contentDerived?: boolean
   privateDirectory?: string
+  quarantineGroupId?: string
+}
+
+export interface QuarantineKeep {
+  groupId: string
+  fileId: string
+  source: string
+  identity: string
+  fingerprint: string
+  memberIds: string[]
 }
 
 export interface Plan {
@@ -156,6 +166,8 @@ export interface Plan {
   operations: Operation[]
   digest: string
   undoBatchId?: string
+  duplicateQuarantine?: true
+  quarantineKeeps?: QuarantineKeep[]
 }
 
 

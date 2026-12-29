@@ -65,6 +65,9 @@ export class Operations {
     if (plan.undoBatchId && edits.some((edit) => edit.target !== undefined)) {
       throw new ButlerError('SFB_UNDO_CONFLICT', '恢复目标固定为文件原路径。')
     }
+    if (plan.duplicateQuarantine && edits.some((edit) => edit.target !== undefined)) {
+      throw new ButlerError('SFB_INVALID_ARGUMENT', '重复文件隔离目标固定在 _待核对重复/ 目录内，仅可调整勾选。')
+    }
     const updated = editPlan(this.guard, root, plan, edits)
     this.store.replacePlan(updated, digest)
     return updated
@@ -89,6 +92,7 @@ export class Operations {
       const plan = this.#plan(planId, expectedDigest)
       this.#checkRoot(plan.rootId, checkedRoot)
       this.store.checkPlan(plan)
+      this.#verifyQuarantineKeeps(checkedRoot, plan)
       if (!plan.operationCount || plan.operationCount !== summarizePlan(plan.operations).selectedCount) throw new ButlerError('SFB_PLAN_EMPTY', '请至少选择一个可执行的文件。')
       if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
       const token = randomBytes(32).toString('base64url')
@@ -160,6 +164,7 @@ export class Operations {
         const plan = this.#plan(planId, expectedDigest)
         const root = this.#checkRoot(plan.rootId, checkedRoot)
         this.store.checkPlan(plan)
+        this.#verifyQuarantineKeeps(root, plan)
         if (root.id !== approval.rootId) throw new ButlerError('SFB_PLAN_MISMATCH', '目录授权已变化。')
         if (this.store.planForBatch(plan.id)) throw new ButlerError('SFB_PLAN_USED', '此计划已有执行记录。')
         const selected = plan.operations.filter((operation) => operation.selected && operation.type !== 'SKIP' && operation.target)
@@ -208,6 +213,27 @@ export class Operations {
     return { ...entry, state: 'succeeded', finishedAt: Date.now(), committedFingerprint: committed }
   }
 
+  #verifyQuarantineKeeps(root: Root, plan: Plan, groupIds?: Set<string>) {
+    if (!plan.duplicateQuarantine) return
+    const keeps = new Map((plan.quarantineKeeps ?? []).map((keep) => [keep.groupId, keep]))
+    const needed = groupIds ?? new Set(plan.operations
+      .filter((operation) => operation.selected && operation.type !== 'SKIP')
+      .map((operation) => operation.quarantineGroupId)
+      .filter((id): id is string => Boolean(id)))
+    for (const groupId of needed) {
+      const keep = keeps.get(groupId)
+      if (!keep) throw new ButlerError('SFB_FILE_CHANGED', '隔离预览缺少保留原件记录，请重新查重。')
+      try {
+        if (this.guard.status(root, keep.source) !== keep.fingerprint) {
+          throw new ButlerError('SFB_FILE_CHANGED', '建议保留的原文件已变化或缺失，已停止隔离，请重新扫描并查重。')
+        }
+      } catch (error) {
+        if (error instanceof ButlerError && error.code === 'SFB_FILE_CHANGED') throw error
+        throw new ButlerError('SFB_FILE_CHANGED', '建议保留的原文件已变化或缺失，已停止隔离，请重新扫描并查重。')
+      }
+    }
+  }
+
   #validateUndo(batch: Batch, operation: Operation) {
     if (batch.kind !== 'undo') return
     const prior = operation.reversesId && this.store.journalEntry(operation.reversesId)
@@ -253,6 +279,11 @@ export class Operations {
               throw new ButlerError('SFB_RECOVERY_REQUIRED', '此路径已有待核实记录。')
             }
             this.#validateUndo(batch, entry.operation)
+            if (entry.operation.quarantineGroupId) {
+              const fullPlan = this.store.plan(batch.planId)
+              if (!fullPlan) throw new ButlerError('SFB_PLAN_MISMATCH', '目录或计划已变化。')
+              this.#verifyQuarantineKeeps(root, fullPlan, new Set([entry.operation.quarantineGroupId]))
+            }
           } catch (error) {
             if (!(error instanceof ButlerError)) throw error
             result = this.#failure(entry, error)
@@ -481,6 +512,7 @@ export class Operations {
     if (!changes.length) throw new ButlerError('SFB_PLAN_EMPTY', '没有确认未执行的操作可供重新预览。')
     const operations = changes.map(({ operation }) => ({ ...operation, id: randomUUID(), retryOfOperationId: operation.id,
       retryVersion: Number(this.store.resolution(operation.id)!.version) + 1 }))
+    const originPlan = this.store.plan(batch.planId)
     const createdAt = Date.now()
     const plan = editPlan(this.guard, root, sealPlan({
       id: randomUUID(), rootId: root.id, rootRevision: root.revision, retryBatchId: batch.id, scanId: batch.scanId, ruleVersion: batch.ruleVersion,
@@ -488,6 +520,7 @@ export class Operations {
       warnings: ['此预览仅包含原批次中已确认未执行的操作。'],
       operationCount: operations.length, totalBytes: operations.reduce((sum, operation) => sum + operation.size, 0),
       ...(batch.reversesBatchId && { undoBatchId: batch.reversesBatchId }),
+      ...(originPlan?.duplicateQuarantine && { duplicateQuarantine: true as const, quarantineKeeps: originPlan.quarantineKeeps }),
     }), [])
     this.store.reserveRetry(plan)
     this.store.addPlan(plan)

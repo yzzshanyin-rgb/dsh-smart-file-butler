@@ -614,3 +614,61 @@ test('只读祖先下可写子目录支持重命名和撤销，直接父目录�
     assert.equal(blocked.operations[0].conflict, 'SFB_PERMISSION_DENIED')
   } finally { await chmod(parent, 0o700); await chmod(child, 0o700) }
 })
+
+test('查重隔离真实执行、二次查重不反向隔离或嵌套、保留项变化阻止执行且可完整撤销', moveOptions, async (t) => {
+  const waitDup = async (butler, scanId) => {
+    const { jobId } = butler.startDuplicates(subject, scanId)
+    for (let i = 0; i < 300; i++) {
+      const { status } = butler.duplicateStatus(subject, jobId)
+      if (!['queued', 'running'].includes(status)) return { jobId, ...butler.duplicatePage(subject, jobId, 0, 25) }
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    assert.fail('查重超时')
+  }
+  // 1) Lowercase a.txt/b.txt and Uppercase A.txt/B.txt + sibling _待核对重复_备份
+  for (const [keepName, copyName] of [['a.txt', 'b.txt'], ['A.txt', 'B.txt']]) {
+    const { root, butler, rootPath } = await fixture(t)
+    await writeFile(join(rootPath, keepName), 'same-content-' + keepName)
+    await writeFile(join(rootPath, copyName), 'same-content-' + keepName)
+    await mkdir(join(rootPath, '_待核对重复_备份'))
+    await writeFile(join(rootPath, '_待核对重复_备份', 'c.txt'), 'other-dup')
+    await writeFile(join(rootPath, 'd.txt'), 'other-dup')
+    const s1 = await butler.waitForScan(butler.startScan(root.id).id)
+    const d1 = await waitDup(butler, s1.id)
+    assert.equal(d1.groupCount, 2, '近似前缀目录 _待核对重复_备份 不应被误排除')
+    const mainGroup = d1.groups.find((g) => g.paths.includes(keepName))
+    const plan = await butler.duplicateQuarantinePlan(subject, d1.jobId, mainGroup.id)
+    assert.equal(plan.operationCount, 1)
+    assert.equal(plan.operations[0].source, copyName)
+    assert.equal(plan.operations[0].target, `_待核对重复/${copyName}`)
+    const batch = await butler.operations.wait(submit(butler, plan).id)
+    assert.equal(batch.successCount, 1)
+    assert.equal(await readFile(join(rootPath, keepName), 'utf8'), 'same-content-' + keepName)
+    assert.equal(await readFile(join(rootPath, '_待核对重复', copyName), 'utf8'), 'same-content-' + keepName)
+    // Re-scan & re-check duplicates: isolated file must NOT cause reverse-quarantine or nesting
+    const s2 = await butler.waitForScan(butler.startScan(root.id).id)
+    const d2 = await waitDup(butler, s2.id)
+    assert.equal(d2.groups.some((g) => g.paths.includes(keepName)), false)
+    assert.equal(d2.groups.some((g) => g.paths.some((p) => p.startsWith('_待核对重复/'))), false)
+    // Undo restores original copy cleanly
+    const undoPlan = butler.undoPreview(batch.id)
+    const undoBatch = await butler.operations.wait(submit(butler, undoPlan).id)
+    assert.equal(undoBatch.successCount, 1)
+    assert.equal(await readFile(join(rootPath, copyName), 'utf8'), 'same-content-' + keepName)
+    await assert.rejects(readFile(join(rootPath, '_待核对重复', copyName)), { code: 'ENOENT' })
+  }
+  // 2) Keep modified/removed between preview -> approve -> start blocks quarantine
+  const { root, butler, rootPath } = await fixture(t)
+  await writeFile(join(rootPath, 'k1.txt'), 'dup-1')
+  await writeFile(join(rootPath, 'k2.txt'), 'dup-1')
+  const s = await butler.waitForScan(butler.startScan(root.id).id)
+  const d = await waitDup(butler, s.id)
+  const plan = await butler.duplicateQuarantinePlan(subject, d.jobId)
+  // Approve before keep disappears, then remove keep before start
+  const grant = butler.operations.approve(plan.id, plan.digest, subject)
+  await rm(join(rootPath, 'k1.txt'))
+  assert.throws(() => butler.operations.start(plan.id, plan.digest, grant.token, subject), { code: 'SFB_FILE_CHANGED' })
+  assert.equal(await readFile(join(rootPath, 'k2.txt'), 'utf8'), 'dup-1')
+  // New approve after keep disappeared also fails with SFB_FILE_CHANGED
+  assert.throws(() => butler.operations.approve(plan.id, plan.digest, subject), { code: 'SFB_FILE_CHANGED' })
+})

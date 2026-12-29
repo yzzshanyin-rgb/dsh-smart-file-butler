@@ -476,3 +476,117 @@ test('模型对根级错误和超过告警上限的失败给出计数', async (t
   assert.deepEqual(view.warnings[0], { path: '', code: 'SFB_ENTRY_UNREADABLE' })
   assert.equal(view.warningOverflow, undefined)
 })
+
+test('查重隔离预览跳过建议保留项与硬链接，导出与隔离均按会话隔离', async (t) => {
+  const { butler, rootPath } = await fixture(t)
+  const root = butler.authorize(rootPath, 6, [], true)
+  await writeFile(join(rootPath, 'a.txt'), 'dup-body')
+  await writeFile(join(rootPath, 'b.txt'), 'dup-body')
+  await link(join(rootPath, 'a.txt'), join(rootPath, 'z-hard.txt'))
+  const run = await scan(butler, root)
+  const report = await duplicateReport(butler, run.id)
+  const exported = butler.duplicateExport('web', report.jobId)
+  assert.equal(exported.groupCount, 1)
+  assert.equal(exported.totalPaths, 3)
+  assert.equal(exported.totalRedundantBytes, 8)
+  assert.throws(() => butler.duplicateExport('other', report.jobId), { code: 'SFB_DUPLICATES_EXPIRED' })
+  await assert.rejects(butler.duplicateQuarantinePlan('other', report.jobId), { code: 'SFB_DUPLICATES_EXPIRED' })
+  const plan = await butler.duplicateQuarantinePlan('web', report.jobId, report.groups[0].id)
+  assert.equal(plan.duplicateQuarantine, true)
+  assert.equal(plan.operations.length, 2)
+  const hard = plan.operations.find((op) => op.source === 'z-hard.txt')
+  const copy = plan.operations.find((op) => op.source === 'b.txt')
+  assert.equal(hard.conflict, 'SFB_HARDLINK_READ_ONLY')
+  assert.equal(hard.selected, false)
+  assert.equal(copy.target, '_待核对重复/b.txt')
+  assert.equal(copy.selected, true)
+  assert.equal(copy.type, 'MOVE')
+  const toggled = butler.operations.selectAll(plan.id, plan.digest, false)
+  assert.equal(toggled.operationCount, 0)
+  // Editing target on quarantine plan is forbidden; empty/invalid groupId rejected
+  assert.throws(() => butler.operations.edit(plan.id, toggled.digest, [{ id: copy.id, selected: true, target: '归档/b.txt' }]),
+    { code: 'SFB_INVALID_ARGUMENT' })
+  await assert.rejects(butler.duplicateQuarantinePlan('web', report.jobId, ''), { code: 'SFB_INVALID_ARGUMENT' })
+  await assert.rejects(butler.duplicateQuarantinePlan('web', report.jobId, 'not-hex'), { code: 'SFB_INVALID_ARGUMENT' })
+  await assert.rejects(butler.duplicateQuarantinePlan('web', report.jobId, '0'.repeat(24)), { code: 'SFB_PLAN_EMPTY' })
+  // If keep file is removed/modified before preview generation, candidate is skipped with SFB_FILE_CHANGED
+  await rm(join(rootPath, 'a.txt'))
+  const brokenKeepPlan = await butler.duplicateQuarantinePlan('web', report.jobId, report.groups[0].id)
+  assert.equal(brokenKeepPlan.operationCount, 0)
+  assert.ok(brokenKeepPlan.operations.every((op) => op.conflict === 'SFB_FILE_CHANGED' && !op.selected))
+  // Hardlink-only group produces 0 selectable operations
+  const hlDir = await mkdtemp(join(resolvedPath, '.sfb-hl-'))
+  t.after(() => rm(hlDir, { recursive: true, force: true }))
+  await writeFile(join(hlDir, 'orig.txt'), 'same')
+  await link(join(hlDir, 'orig.txt'), join(hlDir, 'alias.txt'))
+  const hlRoot = butler.authorize(hlDir, 6, [], false)
+  const hlScan = await scan(butler, hlRoot)
+  const hlReport = await duplicateReport(butler, hlScan.id)
+  const hlPlan = await butler.duplicateQuarantinePlan('web', hlReport.jobId)
+  assert.equal(hlPlan.operationCount, 0)
+  assert.equal(hlPlan.operations[0].conflict, 'SFB_HARDLINK_READ_ONLY')
+  butler.updateRoot(root.id, { expectedRevision: root.revision, allowWrite: true })
+  assert.throws(() => butler.duplicateExport('web', report.jobId), { code: 'SFB_DUPLICATES_EXPIRED' })
+})
+
+test('规则试算只读统计命中、样例与同优先级冲突', async (t) => {
+  const { butler, rootPath } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  const empty = butler.previewRule(root.id, {
+    id: 'r1', name: '发票', priority: 10, enabled: true, when: { extensions: ['pdf'] }, action: { directory: '财务' },
+  })
+  assert.equal(empty.hasScan, false)
+  for (let i = 0; i < 12; i++) await writeFile(join(rootPath, `invoice-${i}.pdf`), '%PDF-1.7')
+  await writeFile(join(rootPath, 'note.txt'), 'hello')
+  await scan(butler, root)
+  const { rulesRevision } = butler.ruleSettings()
+  butler.setRules([
+    { id: 'existing', name: '旧发票规则', priority: 10, enabled: true, when: { extensions: ['pdf'] }, action: { directory: '旧目录' } },
+    { id: 'same-action', name: '等价动作规则', priority: 10, enabled: true, when: { extensions: ['pdf'] }, action: { directory: '财务/发票', skip: false } },
+  ], rulesRevision)
+  const trial = butler.previewRule(root.id, {
+    id: 'r1', name: '新发票规则', priority: 10, enabled: true, when: { extensions: ['pdf'] }, action: { directory: '财务/发票' },
+  })
+  assert.equal(trial.hasScan, true)
+  assert.equal(trial.totalFiles, 13)
+  assert.equal(trial.matchedCount, 12)
+  assert.equal(trial.samples.length, 10)
+  assert.deepEqual(trial.conflicts, [{ ruleName: '旧发票规则', count: 12 }])
+  assert.equal(butler.rules().length, 2)
+  // Higher-priority rule shadows same-priority conflict
+  const rev2 = butler.ruleSettings().rulesRevision
+  butler.setRules([
+    ...butler.rules(),
+    { id: 'top', name: '高优先级总规则', priority: 20, enabled: true, when: { extensions: ['pdf'] }, action: { directory: '高优' } },
+  ], rev2)
+  const shadowed = butler.previewRule(root.id, {
+    id: 'r1', name: '新发票规则', priority: 10, enabled: true, when: { extensions: ['pdf'] }, action: { directory: '财务/发票' },
+  })
+  assert.equal(shadowed.matchedCount, 12)
+  assert.deepEqual(shadowed.conflicts, [])
+  const disabled = butler.previewRule(root.id, {
+    id: 'r2', name: '停用规则', priority: 10, enabled: false, when: { extensions: ['pdf'] }, action: { directory: '财务' },
+  })
+  assert.equal(disabled.matchedCount, 0)
+})
+
+test('历史按整理/撤销筛选且概览返回最近 5 条记录', async (t) => {
+  const { butler, rootPath } = await fixture(t)
+  const root = butler.authorize(rootPath)
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(butler.config.stateDir, 'butler.sqlite3'))
+  t.after(() => db.close())
+  const insert = db.prepare('INSERT INTO batches (id, plan_id, root_id, started_at, data) VALUES (?, ?, ?, ?, ?)')
+  for (let i = 0; i < 6; i++) {
+    const id = `batch-${i}`
+    const kind = i % 2 === 0 ? 'organize' : 'undo'
+    insert.run(id, `plan-${i}`, root.id, 1000 + i, JSON.stringify({
+      id, rootId: root.id, rootPath, planId: `plan-${i}`, kind, status: 'completed',
+      startedAt: 1000 + i, finishedAt: 1000 + i, operationCount: 1, successCount: 1, failedCount: 0, skippedCount: 0, recoveryCount: 0,
+    }))
+  }
+  assert.equal(butler.overview(root.id).history.length, 5)
+  assert.equal(butler.history(0, 25, root.id, false, 'organize').length, 3)
+  assert.equal(butler.history(0, 25, root.id, false, 'undo').length, 3)
+  assert.ok(butler.history(0, 25, root.id, false, 'undo').every((b) => b.kind === 'undo'))
+})

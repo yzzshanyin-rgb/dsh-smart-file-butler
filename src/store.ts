@@ -334,10 +334,42 @@ export class Store {
     }
     // Recovery replays explicitly reviewed targets, independent of classification rules.
     if (plan.undoBatchId || plan.retryBatchId) return
-    if (rulesRevision(this.rules()) !== plan.ruleVersion) throw new ButlerError('SFB_RULES_STALE', '全局规则已更新，请重新预览。')
     const scope = plan.scope
     const scan = this.scan(plan.scanId)
     if (!scope || !scan || scan.invalidated || !scan.generation) throw changed()
+    if (plan.duplicateQuarantine) {
+      if (scope.channel !== 'local') throw changed()
+      const totalFiles = Number(this.#db.prepare("SELECT count(*) AS n FROM entries WHERE scan_id=? AND kind='file'").get(scan.id)?.n)
+      if (totalFiles !== scope.count || scope.scopeDigest !== makeScope(root, scan, false, this.visibility(false), {}, scope.count).scopeDigest) {
+        throw changed()
+      }
+      if (!Array.isArray(plan.quarantineKeeps) || !plan.quarantineKeeps.length) throw changed()
+      const lookup = this.#db.prepare("SELECT relative_path FROM entries WHERE scan_id=? AND kind='file' AND file_id=? LIMIT 1")
+      const keeps = new Map<string, { fileId: string; members: Set<string> }>()
+      for (const keep of plan.quarantineKeeps) {
+        if (!keep.groupId || keeps.has(keep.groupId)) throw changed()
+        const row = lookup.get(scan.id, keep.fileId)
+        if (!row || row.relative_path !== keep.source) throw changed()
+        const members = new Set(keep.memberIds)
+        if (!members.has(keep.fileId)) throw changed()
+        for (const memberId of members) {
+          if (!lookup.get(scan.id, memberId)) throw changed()
+        }
+        keeps.set(keep.groupId, { fileId: keep.fileId, members })
+      }
+      const seen = new Set<string>()
+      for (const op of plan.operations) {
+        if (seen.has(op.fileId)) throw changed()
+        seen.add(op.fileId)
+        const row = lookup.get(scan.id, op.fileId)
+        if (!row || row.relative_path !== op.source) throw changed()
+        const keep = op.quarantineGroupId ? keeps.get(op.quarantineGroupId) : undefined
+        if (!keep || op.fileId === keep.fileId || !keep.members.has(op.fileId)) throw changed()
+        if (op.target != null && !op.target.startsWith('_待核对重复/')) throw changed()
+      }
+      return
+    }
+    if (rulesRevision(this.rules()) !== plan.ruleVersion) throw new ButlerError('SFB_RULES_STALE', '全局规则已更新，请重新预览。')
     const model = scope.channel === 'model'
     if (model && (!root.shareMetadata || (root.aiPrivacy ?? 2) < 2)) throw new ButlerError('SFB_ROOT_NOT_AUTHORIZED', '模型共享已关闭。')
     const revision = this.visibility(model)
@@ -602,15 +634,23 @@ export class Store {
     }
   }
 
-  history(offset: number, limit: number, rootId?: string, model = false) {
-    const where = model
-      ? `WHERE root_id IN (SELECT id FROM roots WHERE json_extract(data, '$.shareMetadata')=1
-          AND coalesce(json_extract(data, '$.aiPrivacy'), 2)>=2)`
-
-      : rootId ? 'WHERE root_id=?' : ''
-    const select = 'SELECT data FROM batches'
-    const sql = `${select} ${where} ORDER BY started_at DESC, id LIMIT ? OFFSET ?`
-    const args = rootId && !model ? [rootId, limit, offset] : [limit, offset]
+  history(offset: number, limit: number, rootId?: string, model = false, kind?: 'organize' | 'undo') {
+    const clauses: string[] = []
+    const args: (string | number)[] = []
+    if (model) {
+      clauses.push(`root_id IN (SELECT id FROM roots WHERE json_extract(data, '$.shareMetadata')=1
+          AND coalesce(json_extract(data, '$.aiPrivacy'), 2)>=2)`)
+    } else if (rootId) {
+      clauses.push('root_id=?')
+      args.push(rootId)
+    }
+    if (!model && kind) {
+      clauses.push("json_extract(data, '$.kind')=?")
+      args.push(kind)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const sql = `SELECT data FROM batches ${where} ORDER BY started_at DESC, id LIMIT ? OFFSET ?`
+    args.push(limit, offset)
     return this.#db.prepare(sql).all(...args).map((row) => decode<Batch>(row.data)!)
   }
 
@@ -834,6 +874,13 @@ export class Store {
   scans(rootId: string, limit = 20) {
     return this.#db.prepare("SELECT id FROM scans s WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL ORDER BY started_at DESC LIMIT ?")
       .all(rootId, limit).map((row) => this.scan(row.id as string)!)
+  }
+
+  latestReadyScan(rootId: string) {
+    const row = this.#db.prepare(
+      "SELECT id FROM scans WHERE root_id=? AND json_extract(data,'$.invalidated') IS NULL AND json_extract(data,'$.status') IN ('completed','partial') ORDER BY started_at DESC LIMIT 1"
+    ).get(rootId)
+    return row ? this.scan(row.id as string) : undefined
   }
 
   addPlan(plan: Plan) {

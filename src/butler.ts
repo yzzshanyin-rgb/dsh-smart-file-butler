@@ -3,15 +3,19 @@ import { extname, posix } from 'node:path'
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises'
 import { suggestWithAI, suggestionEndpoint } from './ai.js'
 import { classify, contentClassification, matches, validateRules } from './classification.js'
-import { fingerprint, Guard, identity } from './guard.js'
+import { fingerprint, Guard, identity, parts } from './guard.js'
 import { Operations } from './operations.js'
 import { changed, digest, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
 import type { Filters, SearchSort } from './scope.js'
-import { planFor } from './plans.js'
+import { sealPlan, summarizePlan, Targets, planFor } from './plans.js'
 import { Store } from './store.js'
 import { checkBackup, listBackups, stateDirectory } from './state.js'
 import { ButlerError, errorCode } from './types.js'
-import type { FileRecord, Log, PlanOptions, PrivacyLevel, Root, Scan, Settings } from './types.js'
+import type { FileRecord, Log, Operation, PlanOptions, PrivacyLevel, QuarantineKeep, Root, Rule, Scan, Settings } from './types.js'
+
+const QUARANTINE_DIR = '_待核对重复'
+const isQuarantinePath = (relativePath: string) => relativePath.split('/')[0]?.normalize('NFC') === QUARANTINE_DIR
+const normalizeRuleAction = (action: Rule['action']) => ({ ...action, skip: action.skip ? true : undefined })
 
 interface ScanOptions {
   recursive?: boolean
@@ -226,12 +230,51 @@ export class Butler {
         ...plan,
         batchId: this.#store.planForBatch(plan.id)?.id,
       })),
-      history: this.#store.history(0, 1, rootId),
+      history: this.#store.history(0, 5, rootId),
     }
   }
 
-  history(offset = 0, limit = 25, rootId?: string, model = false) {
-    return this.#store.history(offset, limit, rootId, model)
+  history(offset = 0, limit = 25, rootId?: string, model = false, kind?: 'organize' | 'undo') {
+    return this.#store.history(offset, limit, rootId, model, kind)
+  }
+
+  previewRule(rootId: string, input: unknown) {
+    this.#root(rootId)
+    const candidate = validateRules([input])[0]!
+    const scan = this.#store.latestReadyScan(rootId)
+    if (!scan) {
+      return {
+        hasScan: false, scanId: null, scanStartedAt: null as number | null, scanPartial: false,
+        totalFiles: 0, matchedCount: 0, samples: [] as string[], conflicts: [] as Array<{ ruleName: string; count: number }>,
+      }
+    }
+    const candidateDigest = digest(normalizeRuleAction(candidate.action))
+    const activeOthers = this.rules().filter((rule) => rule.id !== candidate.id && rule.enabled !== false)
+    const higher = activeOthers.filter((rule) => rule.priority > candidate.priority)
+    const samePriorityDiff = activeOthers.filter((rule) =>
+      rule.priority === candidate.priority && digest(normalizeRuleAction(rule.action)) !== candidateDigest)
+    const files = this.#store.entries(scan.id, true)
+    let matchedCount = 0
+    const samples: string[] = []
+    const conflicts = new Map<string, { ruleName: string; count: number }>()
+    if (candidate.enabled !== false) {
+      for (const file of files) {
+        if (!matches(file, candidate)) continue
+        matchedCount++
+        if (samples.length < 10) samples.push(file.relativePath)
+        if (higher.some((rule) => matches(file, rule))) continue
+        for (const other of samePriorityDiff) {
+          if (!matches(file, other)) continue
+          const prev = conflicts.get(other.id) ?? { ruleName: other.name, count: 0 }
+          prev.count++
+          conflicts.set(other.id, prev)
+        }
+      }
+    }
+    return {
+      hasScan: true, scanId: scan.id, scanStartedAt: scan.startedAt, scanPartial: scan.status === 'partial',
+      totalFiles: scan.files, matchedCount, samples, conflicts: [...conflicts.values()],
+    }
   }
 
   batch(id: string, offset = 0, limit = 25, model = false) {
@@ -573,6 +616,119 @@ export class Butler {
       ({ ...group, paths: paths.slice(pathOffset, pathOffset + 25) })) }
   }
 
+  duplicateExport(owner: string, id: string) {
+    const job = this.#duplicateJob(owner, id)
+    if (!job.result) throw new ButlerError('SFB_SCAN_NOT_READY', '查重尚未完成或已取消。')
+    return {
+      jobId: job.jobId, scanId: job.scanId, rootId: job.rootId, status: job.status,
+      scanPartial: job.scanPartial, minSize: job.minSize,
+      groupCount: job.result.groupCount, totalPaths: job.result.totalPaths,
+      totalRedundantBytes: job.result.totalRedundantBytes,
+      failed: job.result.failed, warnings: job.result.warnings, groups: job.result.groups,
+    }
+  }
+
+  async duplicateQuarantinePlan(owner: string, id: string, groupId?: string) {
+    if (groupId !== undefined && !/^[0-9a-f]{24}$/u.test(groupId)) {
+      throw new ButlerError('SFB_INVALID_ARGUMENT', '无效的重复分组标识。')
+    }
+    const job = this.#duplicateJob(owner, id)
+    if (!job.result) throw new ButlerError('SFB_SCAN_NOT_READY', '查重尚未完成或已取消。')
+    if (!this.#validJob(job)) throw changed()
+    const { root, scan } = this.#readyScan(job.scanId, false)
+    const selectedGroups = groupId !== undefined ? job.result.groups.filter((group) => group.id === groupId) : job.result.groups
+    if (!selectedGroups.length) throw new ButlerError('SFB_PLAN_EMPTY', '未找到可隔离的重复文件组。')
+    const allFiles = this.#store.entries(job.scanId, true)
+    const byPath = new Map(allFiles.map((file) => [file.relativePath, file]))
+    const targets = new Targets(this.#guard, root)
+    const operations: Operation[] = []
+    const quarantineKeeps: QuarantineKeep[] = []
+    const added = new Set<string>()
+    for (const group of selectedGroups) {
+      const records = group.paths
+        .filter((path) => !isQuarantinePath(path))
+        .map((path) => byPath.get(path))
+        .filter((file): file is FileRecord => Boolean(file))
+      if (records.length < 2) continue
+      const identityCounts = new Map<string, number>()
+      for (const file of records) identityCounts.set(file.identity, (identityCounts.get(file.identity) ?? 0) + 1)
+      const keepRecord = (group.suggestedKeep && !isQuarantinePath(group.suggestedKeep) ? byPath.get(group.suggestedKeep) : undefined) ?? records[0]!
+      let keepValid = true
+      try {
+        this.#guard.verify(root, keepRecord)
+      } catch {
+        keepValid = false
+      }
+      quarantineKeeps.push({
+        groupId: group.id, fileId: keepRecord.id, source: keepRecord.relativePath,
+        identity: keepRecord.identity, fingerprint: keepRecord.fingerprint,
+        memberIds: records.map((file) => file.id),
+      })
+      for (const file of records) {
+        if (file.relativePath === keepRecord.relativePath || added.has(file.id)) continue
+        added.add(file.id)
+        const baseOp: Operation = {
+          id: randomUUID(), fileId: file.id, source: file.relativePath, target: null,
+          type: 'SKIP', reason: '重复文件副本（隔离至 _待核对重复）',
+          confidence: 1, fingerprint: file.fingerprint, size: file.size, selected: false,
+          quarantineGroupId: group.id,
+        }
+        if (!keepValid) {
+          operations.push({ ...baseOp, conflict: 'SFB_FILE_CHANGED', reason: '建议保留的原文件已变化或缺失，已跳过本组隔离，请重新查重。' })
+          continue
+        }
+        if (file.identity === keepRecord.identity || (identityCounts.get(file.identity) ?? 0) > 1) {
+          operations.push({ ...baseOp, conflict: 'SFB_HARDLINK_READ_ONLY', reason: '硬链接不占额外空间，已跳过隔离。' })
+          continue
+        }
+        const target = posix.join(QUARANTINE_DIR, file.relativePath)
+        try {
+          this.#guard.verify(root, file)
+          parts(target, true)
+          if (this.#guard.excluded(root, target, true)) {
+            throw new ButlerError('SFB_PATH_ESCAPE', '隔离目录位于排除范围。')
+          }
+          const existing = targets.check(target)
+          if (existing) {
+            operations.push({ ...baseOp, target, conflict: existing,
+              reason: existing === 'SFB_PARENT_CHANGED' ? '父目录的实际拼写不同，请核对。' : '目标名称已被占用。' })
+            continue
+          }
+          if (targets.plannedConflict(target)) {
+            operations.push({ ...baseOp, target, conflict: 'SFB_TARGET_EXISTS', reason: '目标与同一计划中的其他文件或目录冲突。' })
+            continue
+          }
+          const parents = this.#guard.preflight(root, file.relativePath, target)
+          targets.reserve(target)
+          operations.push({ ...baseOp, target, parents, selected: true, type: 'MOVE', reason: '重复文件副本（建议隔离至 _待核对重复）' })
+        } catch (error) {
+          const code = errorCode(error)
+          operations.push({ ...baseOp, target, conflict: code,
+            reason: error instanceof ButlerError ? error.message : '无法校验文件或隔离目录。' })
+        }
+      }
+    }
+    if (!operations.length || !quarantineKeeps.length) throw new ButlerError('SFB_PLAN_EMPTY', '没有可隔离的重复文件副本。')
+    const createdAt = Date.now()
+    const visibility = this.#store.visibility(false)
+    const summary = summarizePlan(operations)
+    const plan = sealPlan({
+      id: randomUUID(), rootId: root.id, scanId: scan.id, ruleVersion: rulesRevision(this.#store.rules()),
+      rootRevision: root.revision, duplicateQuarantine: true, quarantineKeeps,
+      scope: makeScope(root, scan, false, visibility, {}, allFiles.length),
+      createdAt, expiresAt: createdAt + this.config.planTtlSeconds * 1000,
+      operationCount: summary.selectedCount, totalBytes: summary.totalBytes,
+      warnings: scan.status === 'partial' ? ['扫描结果不完整，本预览仅包含已成功读取的文件。'] : [],
+      operations,
+    })
+    this.#store.transaction(() => {
+      this.#unchanged(root, false)
+      this.#store.checkPlan(plan)
+      this.#store.addPlan(plan)
+    })
+    return plan
+  }
+
   duplicates(id: string, minSize = 0, maxGroups = 25, model = false, signal?: AbortSignal) {
     return this.#track(this.#duplicates(id, minSize, maxGroups, model, signal))
   }
@@ -596,7 +752,7 @@ export class Butler {
         signal?.throwIfAborted()
         this.#unchanged(root, model)
       }
-      if (file.size < minSize) continue
+      if (file.size < minSize || isQuarantinePath(file.relativePath)) continue
       const group = sizes.get(file.size) ?? []
       group.push(file)
       sizes.set(file.size, group)
