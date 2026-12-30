@@ -29,6 +29,12 @@ const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(
   value && typeof value === 'object' ? Object.fromEntries(Object.entries(value)
     .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => [k, canonical(v)])) : value
 export const rulesRevision = (rules: Rule[]) => digest(canonical(rules))
+export const ruleActionDigest = (action: Rule['action']) => digest({
+  category: action.category,
+  directory: action.directory,
+  rename: action.rename,
+  skip: action.skip ? true : undefined,
+})
 
 export function filters(input: Filters): Filters {
   const out: Filters = {}

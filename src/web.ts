@@ -248,11 +248,11 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
   switch (action) {
     case 'roots':
       return { roots: (butler.roots() as Root[]).map((root) => ({ ...root, aiPrivacy: privacy(root) })),
-        writable: canMove(), excludedNames, retention: butler.config.historyRetentionDays,
+        writable: canMove(), excludedNames, retention: butler.config.historyRetentionDays, maxDepth: butler.config.maxDepth,
         ai: butler.config.enableAI ? { host: new URL(butler.config.aiEndpoint).host, model: butler.config.aiModel } : null }
     case 'root-add': {
       try {
-        return butler.authorize(string(args.path), integer(args.maxDepth, butler.config.maxDepth, 64),
+        return butler.authorize(string(args.path), integer(args.maxDepth, butler.config.maxDepth, butler.config.maxDepth),
           strings(args.exclude), boolean(args.shareMetadata), boolean(args.allowWrite), privacyLevel())
       } catch (error) {
         if (errorCode(error) === 'SFB_INVALID_ARGUMENT') throw new ButlerError('SFB_INVALID_CONFIG', '目录设置格式无效。')
@@ -264,7 +264,7 @@ async function dispatch(butler: Butler, args: Record<string, unknown>, owner: Se
       const rootId = uid(args.rootId)
       try {
         return butler.updateRoot(rootId, { expectedRevision: optional(args.expectedRevision),
-          maxDepth: args.maxDepth === undefined ? undefined : integer(args.maxDepth, 0, 64),
+          maxDepth: args.maxDepth === undefined ? undefined : integer(args.maxDepth, 0, butler.config.maxDepth),
           exclude: args.exclude === undefined ? undefined : strings(args.exclude),
           shareMetadata: args.shareMetadata === undefined ? undefined : boolean(args.shareMetadata),
           allowWrite: args.allowWrite === undefined ? undefined : boolean(args.allowWrite), aiPrivacy: privacyLevel(),

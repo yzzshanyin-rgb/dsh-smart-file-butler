@@ -5,7 +5,7 @@ import { suggestWithAI, suggestionEndpoint } from './ai.js'
 import { classify, contentClassification, matches, validateRules } from './classification.js'
 import { fingerprint, Guard, identity, parts } from './guard.js'
 import { Operations } from './operations.js'
-import { changed, digest, filters, makeScope, matchesFilter, rulesRevision } from './scope.js'
+import { changed, digest, filters, makeScope, matchesFilter, ruleActionDigest, rulesRevision } from './scope.js'
 import type { Filters, SearchSort } from './scope.js'
 import { sealPlan, summarizePlan, Targets, planFor } from './plans.js'
 import { Store } from './store.js'
@@ -15,7 +15,6 @@ import type { FileRecord, Log, Operation, PlanOptions, PrivacyLevel, QuarantineK
 
 const QUARANTINE_DIR = '_待核对重复'
 const isQuarantinePath = (relativePath: string) => relativePath.split('/')[0]?.normalize('NFC') === QUARANTINE_DIR
-const normalizeRuleAction = (action: Rule['action']) => ({ ...action, skip: action.skip ? true : undefined })
 
 interface ScanOptions {
   recursive?: boolean
@@ -248,11 +247,11 @@ export class Butler {
         totalFiles: 0, matchedCount: 0, samples: [] as string[], conflicts: [] as Array<{ ruleName: string; count: number }>,
       }
     }
-    const candidateDigest = digest(normalizeRuleAction(candidate.action))
+    const candidateDigest = ruleActionDigest(candidate.action)
     const activeOthers = this.rules().filter((rule) => rule.id !== candidate.id && rule.enabled !== false)
     const higher = activeOthers.filter((rule) => rule.priority > candidate.priority)
     const samePriorityDiff = activeOthers.filter((rule) =>
-      rule.priority === candidate.priority && digest(normalizeRuleAction(rule.action)) !== candidateDigest)
+      rule.priority === candidate.priority && ruleActionDigest(rule.action) !== candidateDigest)
     const files = this.#store.entries(scan.id, true)
     let matchedCount = 0
     const samples: string[] = []

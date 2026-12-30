@@ -29,7 +29,19 @@ jobs:
       - run: SFB_TEST_WRITES=0 node --test test/operations.test.mjs
         if: runner.os == 'macOS'
       - run: SFB_BENCH_CI=1 node test/benchmark.mjs
-      - run: npm pack --dry-run
+      - name: Verify release tarball gate (macOS ARM64)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          tgz=$(npm pack | tail -n 1)
+          node scripts/verify-release.mjs "$tgz"
+          rm -f "$tgz"
+      - name: Verify release gate blocks non-macOS-ARM64 packing
+        if: runner.os != 'macOS' || runner.arch != 'ARM64'
+        run: |
+          if npm pack --dry-run; then
+            echo "Expected release gate to reject packaging on non-macOS-ARM64" >&2
+            exit 1
+          fi
 
   windows-build:
     runs-on: windows-latest

@@ -1,4 +1,4 @@
-import { digest, rulesRevision } from './scope.js'
+import { digest, ruleActionDigest, rulesRevision } from './scope.js'
 import { randomUUID } from 'node:crypto'
 import { dirname, posix } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -121,7 +121,7 @@ function proposal(root: Root, file: FileRecord, rules: Rule[], options: PlanOpti
     }
     const hits = rules.filter((rule) => matches(file, rule))
     const first = hits[0]
-    if (first && hits.some((rule) => rule.priority === first.priority && digest(rule.action) !== digest(first.action))) {
+    if (first && hits.some((rule) => rule.priority === first.priority && ruleActionDigest(rule.action) !== ruleActionDigest(first.action))) {
       return skip(operation, `同优先级规则动作冲突（${hits.filter((rule) => rule.priority === first.priority).map((rule) => rule.name).join('、')}）。`, 'SFB_RULE_CONFLICT')
     }
     if (first?.action.skip) return skip(operation, `规则「${first.name}」要求保留原位置。`)

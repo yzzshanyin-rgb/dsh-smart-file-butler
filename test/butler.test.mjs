@@ -570,6 +570,38 @@ test('规则试算只读统计命中、样例与同优先级冲突', async (t) =
   assert.equal(disabled.matchedCount, 0)
 })
 
+test('规则试算与正式预览对 skip:false 与键序使用一致的动作等价判定', async (t) => {
+  const { butler, rootPath } = await fixture(t)
+  await writeFile(join(rootPath, 'a.txt'), 'hello')
+  const root = butler.authorize(rootPath)
+  const finished = await scan(butler, root)
+  const { rulesRevision } = butler.ruleSettings()
+  const baseRule = { id: 'r1', name: '规则一', priority: 10, enabled: true, when: { extensions: ['txt'] }, action: { directory: 'docs', category: '文档' } }
+  const equivRule = { id: 'r2', name: '规则二', priority: 10, enabled: true, when: { extensions: ['txt'] }, action: { category: '文档', skip: false, directory: 'docs' } }
+  butler.setRules([baseRule], rulesRevision)
+  const trialOk = butler.previewRule(root.id, equivRule)
+  assert.equal(trialOk.matchedCount, 1)
+  assert.deepEqual(trialOk.conflicts, [])
+  butler.setRules([baseRule, equivRule], butler.ruleSettings().rulesRevision)
+  const scope = butler.search(finished.id, {}).scope
+  const planOk = await butler.createPlan(finished.id, { scope })
+  assert.equal(planOk.operationCount, 1)
+  assert.equal(planOk.operations[0].conflict, undefined)
+  assert.equal(planOk.operations[0].type, 'MOVE')
+  assert.equal(planOk.operations[0].target, 'docs/a.txt')
+
+  // Truly different same-priority action must report conflict in BOTH trial and plan
+  const diffRule = { id: 'r3', name: '冲突规则', priority: 10, enabled: true, when: { extensions: ['txt'] }, action: { directory: 'other' } }
+  const trialConflict = butler.previewRule(root.id, diffRule)
+  assert.equal(trialConflict.matchedCount, 1)
+  assert.deepEqual(trialConflict.conflicts.map((c) => c.ruleName).sort(), ['规则一', '规则二'])
+  butler.setRules([baseRule, diffRule], butler.ruleSettings().rulesRevision)
+  const planConflict = await butler.createPlan(finished.id, { scope })
+  assert.equal(planConflict.operationCount, 0)
+  assert.equal(planConflict.operations[0].type, 'SKIP')
+  assert.equal(planConflict.operations[0].conflict, 'SFB_RULE_CONFLICT')
+})
+
 test('历史按整理/撤销筛选且概览返回最近 5 条记录', async (t) => {
   const { butler, rootPath } = await fixture(t)
   const root = butler.authorize(rootPath)

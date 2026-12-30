@@ -193,3 +193,66 @@ test('查重 JSON 报告票据单次有效且校验同源，history 拒绝非法
   assert.equal(JSON.parse(first.raw).totalPaths, 2)
   assert.equal((await getReport(reportUrl)).status, 403)
 })
+
+test('Web roots 返回宿主 maxDepth，新建与编辑严格校验 0/2/6 及越界深度', async (t) => {
+  const { mkdtemp, rm, mkdir } = await import('node:fs/promises')
+  const { join } = await import('node:path')
+  const { homedir } = await import('node:os')
+  const { Butler } = await import('../dist/butler.js')
+  const { settings } = await import('../dist/config.js')
+
+  for (const hostMax of [0, 2, 6]) {
+    const dir = await mkdtemp(join(homedir(), `.sfb-depth-${hostMax}-`))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const folder = join(dir, 'work')
+    await mkdir(folder)
+    const butler = new Butler(settings({ stateDir: join(dir, 'state'), maxDepth: hostMax }))
+    t.after(() => butler.close())
+    const routes = new Map()
+    const host = `127.0.0.1:${3090 + hostMax}`
+    const origin = 'http://' + host
+    const peer = { principal: { kind: 'owner' } }
+    registerWeb({ inject: (_, mount) => mount({
+      webServer: {
+        getOrigin: () => origin,
+        register: ({ path, handler }) => { routes.set(path, handler); return () => routes.delete(path) },
+      },
+      connection: { browserPeer: peer, admit: () => ({ peer }) },
+      effect: (fn) => t.after(fn()),
+    }) }, butler)
+    const cookie = 'dsh-auth-' + createHash('sha256').update(host).digest('base64url') + '=v1.owner'
+    let nonce
+    const pageReq = Object.assign(Readable.from([]), { method: 'GET', socket: { remoteAddress: '127.0.0.1' }, headers: { host, cookie } })
+    const pageRes = Object.assign(new EventEmitter(), { writeHead: () => {}, end: (body) => { nonce = body.match(/name="sfb-nonce" content="([^"]+)"/u)?.[1] } })
+    await routes.get(webPath)(pageReq, pageRes, peer)
+    const call = async (body) => {
+      const req = Object.assign(Readable.from([JSON.stringify(body)]), {
+        method: 'POST', socket: { remoteAddress: '127.0.0.1' },
+        headers: { host, origin, cookie, 'content-type': 'application/json', 'sec-fetch-site': 'same-origin', 'x-sfb-nonce': nonce },
+      })
+      const res = Object.assign(new EventEmitter(), { writeHead(status) { this.status = status }, end(raw) { this.body = JSON.parse(raw) } })
+      await routes.get(`${webPath}/api`)(req, res, peer)
+      return res
+    }
+    const rootsRes = await call({ action: 'roots' })
+    assert.equal(rootsRes.status, 200)
+    assert.equal(rootsRes.body.data.maxDepth, hostMax)
+
+    // Exceeding host maxDepth or negative is rejected on root-add
+    assert.equal((await call({ action: 'root-add', path: folder, maxDepth: hostMax + 1 })).status, 400)
+    assert.equal((await call({ action: 'root-add', path: folder, maxDepth: -1 })).status, 400)
+
+    // Authorizing at exact hostMax boundary succeeds
+    const added = await call({ action: 'root-add', path: folder, maxDepth: hostMax })
+    assert.equal(added.status, 200)
+    assert.equal(added.body.data.maxDepth, hostMax)
+
+    // root-update boundary: hostMax + 1 rejected, 0 accepted
+    const rootId = added.body.data.id
+    const rev = added.body.data.revision
+    assert.equal((await call({ action: 'root-update', rootId, expectedRevision: rev, maxDepth: hostMax + 1 })).status, 400)
+    const updated = await call({ action: 'root-update', rootId, expectedRevision: rev, maxDepth: 0 })
+    assert.equal(updated.status, 200)
+    assert.equal(updated.body.data.maxDepth, 0)
+  }
+})

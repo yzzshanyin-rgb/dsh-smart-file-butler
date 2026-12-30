@@ -224,6 +224,7 @@ async function refreshRoots() {
   state.writable = result.writable
   state.excluded = result.excludedNames
   state.retention = result.retention
+  state.maxDepth = result.maxDepth ?? 6
   state.ai = result.ai
   state.root = currentRoot()?.id ?? state.roots[0]?.id ?? null
   rootPicker.replaceChildren(...select([
@@ -1414,9 +1415,11 @@ function rootForm(root, capability) {
     }, 'danger')))
   const path = input('text', root?.path, '/…/业务资料')
   path.disabled = Boolean(root)
-  const depth = input('number', root?.maxDepth ?? 6)
+  const maxDepthLimit = state.maxDepth ?? 6
+  const depth = input('number', root?.maxDepth ?? maxDepthLimit)
   depth.min = '0'
-  depth.max = '64'
+  depth.max = String(maxDepthLimit)
+  depth.step = '1'
   const exclude = input('text', root?.exclude.join(', '), '缓存/**, drafts')
   if (root) depth.dataset.rootSettings = exclude.dataset.rootSettings = '1'
   const privacy = select([['0', 'L0 完全离线'], ['1', 'L1 基础元数据'],
@@ -1443,7 +1446,7 @@ function rootForm(root, capability) {
     sub('Web AI 建议', field('允许发送的 AI 数据级别', privacy), el('p', 'L3 不发送路径字段，正文仍可能含敏感信息。', 'muted')),
     el('p', 'DSH 模型访问需达到 L2 并单独开启。AI 建议逐文件确认发送。已发送的数据无法由插件撤回。', 'muted'),
     toolbar(button(root ? '保存目录设置' : '授权目录', async () => {
-      if (!depth.value || !depth.checkValidity()) throw new Error('请输入最大深度，0 表示仅扫描根层。')
+      if (depth.value === '' || !depth.checkValidity()) throw new Error(`请输入 0–${maxDepthLimit} 之间的整数最大深度，0 表示仅扫描根层。`)
       const values = { maxDepth: +depth.value, exclude: exclude.value.split(',').map((part) => part.trim()).filter(Boolean),
         shareMetadata: !share.control.disabled && share.control.checked, allowWrite: write.control.checked, aiPrivacy: Number(privacy.value) }
       const delta = Object.fromEntries(Object.entries(values).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(root?.[key])))

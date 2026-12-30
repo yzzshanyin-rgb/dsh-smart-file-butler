@@ -1,5 +1,11 @@
 # 变更记录
 
+## 1.2.2（2026-12-30）
+
+- **发布门禁加固**：新增 `scripts/verify-release.mjs` 并接入 `prepack` / `prepublishOnly` 与 GitHub Actions，保留 Linux/Windows 源码构建，同时禁止在非 macOS ARM64 环境打包或发布 npm；强制校验 `dist/cli.js` 与 `dist/native/move-darwin-arm64` 权限、`move-darwin-arm64` 及 `path-darwin-arm64.node` 的 ARM64 Mach-O 架构与产物集合。
+- **规则试算与正式预览对齐**：统一在 `src/scope.ts` 中通过 `ruleActionDigest` 规范化规则动作（归一化 `skip: false` 与键序），修复同优先级等价规则在试算无冲突却在正式预览误报 `SFB_RULE_CONFLICT` 的不一致问题。
+- **目录深度上限与宿主配置一致**：`roots` 接口返回宿主实际 `maxDepth` 上限，`root-add` / `root-update` 与 Web 目录表单同步采用真实上限与默认值，修复宿主配置低深度时默认表单授权失败及前端允许输入越界深度的问题。
+
 ## 1.2.1（2026-12-29）
 
 - **前端界面重构（精密档案工作台风格）**：将双层顶栏与 248px 左侧边栏合并为单行吸顶工作台顶栏与居中宽幅主画布，为文件路径与整理预览表格释放横向空间；移动端自动折行并保持 ≥ 44px 触控区与零横向溢出。
